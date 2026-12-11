@@ -108,7 +108,6 @@ impl RangeBackend for CpuRangeBackend {
         match self.inner.add_input(buf, input_num as i32, tok)? {
             AddResult::Accepted => {
                 self.added = true;
-                self.drain();
                 Ok(())
             }
             AddResult::Full(_) => Err(BackendError::new("CPU staging full")),
