@@ -10,7 +10,7 @@ jobs:
       BUILD_ARCH: arm64
       BUILD_LOGLEVEL: verbose
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: npm install --production --ignore-scripts
       - run: npm install --production
         working-directory: nexe
