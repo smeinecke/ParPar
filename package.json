@@ -33,7 +33,7 @@
   },
   "gypfile": true,
   "dependencies": {
-    "async": "0.2.0 - 2.9999.9999"
+    "async": "0.2.0 - 3.2.7"
   },
   "bugs": {
     "url": "https://github.com/animetosho/parpar/issues"
