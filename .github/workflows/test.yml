@@ -17,7 +17,7 @@ jobs:
     runs-on: windows-${{ matrix.compiler.os }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ilammy/setup-nasm@v1
       - uses: petarpetrovt/setup-sde@v6.0
       - run: |
@@ -55,7 +55,7 @@ jobs:
     runs-on: windows-${{ matrix.compiler.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: |
           mkdir test\gf16\build
           cmake -B test\gf16\build -S test\gf16 -G "Visual Studio ${{ matrix.compiler.vsver }}" -T ${{ matrix.compiler.toolset }} -A ${{ matrix.arch }}
@@ -93,7 +93,7 @@ jobs:
           msystem: ${{matrix.sys.sys}}
           #update: true
           install: cmake mingw-w64-${{matrix.sys.env}}-${{matrix.compiler.cc}} make git
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: |
           mkdir test/gf16/build
           cmake -B test/gf16/build -S test/gf16 -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=${{matrix.compiler.cc}} -DCMAKE_CXX_COMPILER=${{matrix.compiler.cxx}}
@@ -132,7 +132,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: sudo dpkg --add-architecture i386
         if: ${{ matrix.t.arch == 'i386' }}
       - run: sudo apt update
@@ -209,7 +209,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: sudo dpkg --add-architecture i386
         if: ${{ matrix.t.arch == 'i386' }}
       - run: sudo apt update && sudo apt install -y clang-${{ matrix.cc_ver }} cmake
@@ -277,7 +277,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: sudo apt update && sudo apt install -y clang-15 cmake
       - run: |
           mkdir test/gf16/build
@@ -311,7 +311,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: sudo apt update && sudo apt install -y qemu-user-static
         if: ${{ matrix.t.arch != 'amd64' }}
       - uses: Lesmiscore/musl-cross-compilers@jockie
@@ -343,7 +343,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: echo -e "deb http://azure.archive.ubuntu.com/ubuntu noble main restricted universe multiverse" | sudo tee /etc/apt/sources.list.d/noble.list
       - run: sudo apt update
       - run: sudo apt remove -y chrony   # libc dependency conflicts with POCL?
@@ -371,7 +371,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # workaround https://forums.developer.apple.com/forums/thread/737707
       - run: echo "LDFLAGS=-Wl,-ld_classic" >> $GITHUB_ENV
         if: ${{ matrix.os == 'macos-15-intel' && matrix.compiler.cc == 'gcc-15' }}
@@ -398,7 +398,7 @@ jobs:
     name: Test freebsd amd64
     timeout-minutes: 45
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - uses: vmactions/freebsd-vm@v1
       with:
         copyback: false
@@ -422,7 +422,7 @@ jobs:
     name: Test netbsd amd64
     timeout-minutes: 45
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - uses: vmactions/netbsd-vm@v1
       with:
         copyback: false

@@ -11,7 +11,7 @@ jobs:
       BUILD_LOGLEVEL: verbose
       BUILD_STATIC: '--partly-static'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: cyberjunk/gha-ubuntu-cross@v5
         with:
           arch: 'arm64'

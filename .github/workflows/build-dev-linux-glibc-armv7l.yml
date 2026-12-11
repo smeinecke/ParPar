@@ -16,7 +16,7 @@ jobs:
         id: py
         with:
           python-version: '3.9' # workaround "cannot import name 'Mapping' from 'collections'" error
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: cyberjunk/gha-ubuntu-cross@v5
         with:
           arch: 'armhf'
