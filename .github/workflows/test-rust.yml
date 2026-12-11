@@ -6,6 +6,9 @@ on:
       - 'rust/**'
       - '.github/workflows/test-rust.yml'
 
+permissions:
+  contents: read
+
 jobs:
   # Workspace suite (differential tests vs the C++ FFI oracle; OpenCL tests
   # auto-skip without a device; e2e_gen auto-skips without a JS oracle)

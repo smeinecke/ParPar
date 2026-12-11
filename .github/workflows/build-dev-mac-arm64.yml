@@ -2,6 +2,9 @@ name: Build dev MacOS arm64 binary
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-dev-mac-arm64:
     name: Build dev arm64 MacOS binary

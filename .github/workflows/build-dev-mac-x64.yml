@@ -2,6 +2,9 @@ name: Build dev MacOS x64 binary
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-dev-mac-x64:
     name: Build dev x64 MacOS binary

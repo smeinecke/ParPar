@@ -2,6 +2,9 @@ name: Build dev Linux-static amd64 binary
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-dev-linux-static-amd64:
     name: Build dev amd64 Linux static binary

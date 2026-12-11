@@ -2,6 +2,9 @@ name: Test Rust macOS arm64
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: cargo test (macos-15)

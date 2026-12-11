@@ -2,6 +2,9 @@ name: Build dev Win64 binary
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-dev-win64:
     name: Build dev x64 Windows binary

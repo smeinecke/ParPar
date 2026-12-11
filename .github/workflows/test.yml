@@ -2,6 +2,9 @@ name: Test GF16/Hasher
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   test-win-x86:
     strategy:

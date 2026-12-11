@@ -5,6 +5,9 @@ name: Build JS (nexe) release binary
 on:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-win64:
     name: Build x64 Windows binary

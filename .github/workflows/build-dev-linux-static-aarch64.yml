@@ -2,6 +2,9 @@ name: Build dev Linux-static aarch64 binary
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-dev-linux-static-aarch64:
     name: Build dev aarch64 Linux static binary
