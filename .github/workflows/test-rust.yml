@@ -173,6 +173,7 @@ jobs:
         run: |
           mkdir -p /tmp/qemu-user/root
           cd /tmp/qemu-user
+          sudo apt-get update
           apt-get download qemu-user
           dpkg-deb -x qemu-user_*.deb root
       - name: aarch64 NEON/CLMul/SHA3 tests
