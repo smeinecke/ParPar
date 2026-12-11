@@ -1363,7 +1363,7 @@ bool PAR2ProcOCL::setup_kernels(Galois16OCLMethods method, unsigned targetInputB
 	switch(method) {
 	case GF16OCL_BY2:
 		while(1) {
-			if(inputBatchSize*sizePerWorkGroup > deviceLocalSize)
+			if(static_cast<size_t>(inputBatchSize)*sizePerWorkGroup > deviceLocalSize)
 				inputBatchSize = (unsigned)(deviceLocalSize / sizePerWorkGroup);
 			
 			if(inputBatchSize < 1 && deviceLocalSize >= 2048) {
@@ -1394,7 +1394,7 @@ bool PAR2ProcOCL::setup_kernels(Galois16OCLMethods method, unsigned targetInputB
 		// TODO: compute ideal iteration count
 		while(1) {
 			groupIterations = (unsigned)round_down_pow2(
-				deviceLocalSize / (sizePerWorkGroup * inputBatchSize)
+				deviceLocalSize / (static_cast<size_t>(sizePerWorkGroup) * inputBatchSize)
 			);
 			
 			if(groupIterations < 1 && deviceLocalSize >= 2048) {
@@ -1439,7 +1439,7 @@ bool PAR2ProcOCL::setup_kernels(Galois16OCLMethods method, unsigned targetInputB
 		}
 		
 		while(1) {
-			if(inputBatchSize*sizePerWorkGroup > deviceLocalSize)
+			if(static_cast<size_t>(inputBatchSize)*sizePerWorkGroup > deviceLocalSize)
 				inputBatchSize = (unsigned)(deviceLocalSize / sizePerWorkGroup);
 			
 			if(inputBatchSize < 1 && deviceLocalSize >= 2048) {
@@ -1513,8 +1513,8 @@ bool PAR2ProcOCL::setup_kernels(Galois16OCLMethods method, unsigned targetInputB
 			if(method == GF16OCL_LOOKUP_GRP2) tableSize *= 2;
 			while(1) {
 				groupIterations = (unsigned)round_down_pow2(
-					(deviceLocalSize - inputBatchSize*tableSize)
-					/ (sizePerWorkGroup * inputBatchSize)
+					(deviceLocalSize - static_cast<size_t>(inputBatchSize)*tableSize)
+					/ (static_cast<size_t>(sizePerWorkGroup) * inputBatchSize)
 				);
 				if(groupIterations < 1 && deviceLocalSize >= 8192) {
 					// maybe the workgroup is too big
@@ -1557,7 +1557,7 @@ bool PAR2ProcOCL::setup_kernels(Galois16OCLMethods method, unsigned targetInputB
 	if(groupIterations < 1 || outputsPerGroup < 1) return false;
 	
 	// for very small slices, scale down iterations/wgSize
-	if(sizePerWorkGroup * groupIterations > sliceSizeCksum) {
+	if(static_cast<size_t>(sizePerWorkGroup) * groupIterations > sliceSizeCksum) {
 		// scale down iterations first
 		if(groupIterations > 1) {
 			groupIterations = (unsigned)CEIL_DIV(sliceSizeCksum, sizePerWorkGroup);
@@ -1751,7 +1751,7 @@ bool PAR2ProcOCL::setup_kernels(Galois16OCLMethods method, unsigned targetInputB
 	
 	
 	// avoid uneven workgroups by aligning to workgroup size
-	bytesPerGroup = sizePerWorkGroup * groupIterations;
+	bytesPerGroup = static_cast<size_t>(sizePerWorkGroup) * groupIterations;
 	size_t sliceGroups = CEIL_DIV(sliceSizeCksum, bytesPerGroup);
 	processRange = cl::NDRange(sliceGroups * wgSize, CEIL_DIV(numOutputs, outputsPerThread));
 	sliceSizeAligned = sliceGroups*bytesPerGroup;
@@ -1870,8 +1870,8 @@ bool PAR2ProcOCL::setup_kernels(Galois16OCLMethods method, unsigned targetInputB
 			area.coeffs = cl::Buffer(context, bufferFlags, inputBatchSize*sizeof(uint16_t));
 			area.procCoeffs.resize(inputBatchSize);
 		} else {
-			area.coeffs = cl::Buffer(context, bufferFlags, inputBatchSize*numOutputs*sizeof(uint16_t));
-			area.procCoeffs.resize(inputBatchSize*numOutputs);
+			area.coeffs = cl::Buffer(context, bufferFlags, static_cast<size_t>(inputBatchSize)*numOutputs*sizeof(uint16_t));
+			area.procCoeffs.resize(static_cast<size_t>(inputBatchSize)*numOutputs);
 		}
 	}
 	// TODO: check if supports CPU shared memory and use host mem (CL_MEM_USE_HOST_PTR) instead? avoids a transfer when retrieving output; downside is that currently our API works by the caller supplying a buffer to write into, so would be a big change

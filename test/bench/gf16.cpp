@@ -324,7 +324,7 @@ void mat_mul_packed2(const Galois16Mul& g, void* mutScratch, const void* input, 
 			int procSize = MIN(len-round*chunkSize, chunkSize);
 			uint16_t* vals = factors + out*numInputs;
 			
-			char* dstPtr = (char*)output + out*procSize + round*numOutputs*chunkSize;
+			char* dstPtr = (char*)output + out*procSize + static_cast<size_t>(round)*numOutputs*chunkSize;
 			if(!add) memset(dstPtr, 0, procSize);
 			if(round == numChunks-1) {
 				if(out < numOutputs-1) {
@@ -350,7 +350,7 @@ void mat_mul_packed2(const Galois16Mul& g, void* mutScratch, const void* input, 
 			unsigned int round = loop / numOutputs;
 			int procSize = MIN(len-round*chunkSize, chunkSize);
 			
-			char* dstPtr = (char*)output + out*procSize + round*numOutputs*chunkSize;
+			char* dstPtr = (char*)output + out*procSize + static_cast<size_t>(round)*numOutputs*chunkSize;
 			if(!add) memset(dstPtr, 0, procSize);
 			if(oNums[out])
 				g.mul_add_multi_packed(numInputs, numInputs, dstPtr, (const char*)input + round*chunkSize*numInputs, procSize, factors + out*numInputs, mutScratch);

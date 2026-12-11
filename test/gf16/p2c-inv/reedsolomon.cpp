@@ -194,7 +194,7 @@ bool ReedSolomon_Compute(const vector<bool> &present, vector<RSOutputRow> output
   vector<Galois16> rightmatrix;
   if (datamissing > 0)
   {
-    rightmatrix = vector<Galois16>(outcount * outcount);
+    rightmatrix = vector<Galois16>(static_cast<size_t>(outcount) * outcount);
   }
 
   // Fill in the two matrices:
