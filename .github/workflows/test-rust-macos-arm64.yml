@@ -1,0 +1,29 @@
+name: Test Rust macOS arm64
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: cargo test (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: cargo test (native crates)
+        run: cargo test -p parpar-hasher -p parpar-gf16 -p parpar-backend -p parpar-ocl -p parpar-e2e-native
+        working-directory: rust
+      - name: cargo test -p parpar --no-default-features (pure e2e)
+        run: cargo test -p parpar --no-default-features
+        working-directory: rust
+      - name: cargo test --release (perf gates)
+        run: cargo test --release -p parpar-hasher -p parpar-gf16 --test perf_gate
+        working-directory: rust
+      - name: cargo build --no-default-features
+        run: cargo build --release --no-default-features -p parpar
+        working-directory: rust

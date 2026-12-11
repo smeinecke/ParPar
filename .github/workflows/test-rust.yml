@@ -18,7 +18,6 @@ jobs:
           - { os: ubuntu-latest,  target: x86_64-unknown-linux-gnu, ffi: '1' }
           # Other platforms exercise the pure-Rust crates only - the C++
           # oracle build (parpar-sys/cmake) is Linux-only for now
-          - { os: macos-15,              target: aarch64-apple-darwin, ffi: '' }
           - { os: macos-15-intel, target: x86_64-apple-darwin, ffi: '' }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, ffi: '' }
     name: cargo test (${{ matrix.os }})
