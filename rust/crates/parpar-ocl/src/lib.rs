@@ -120,10 +120,12 @@ pub fn platforms() -> Vec<Platform> {
         if (cl.clGetPlatformIDs)(0, std::ptr::null_mut(), &mut n) != CL_SUCCESS || n == 0 {
             return Vec::new();
         }
-        let mut ids = vec![std::ptr::null_mut(); n as usize];
-        if (cl.clGetPlatformIDs)(n, ids.as_mut_ptr(), std::ptr::null_mut()) != CL_SUCCESS {
+        let mut ids = Vec::with_capacity(n as usize);
+        let mut written = 0u32;
+        if (cl.clGetPlatformIDs)(n, ids.as_mut_ptr(), &mut written) != CL_SUCCESS {
             return Vec::new();
         }
+        ids.set_len(written.min(n) as usize);
         ids.into_iter().map(Platform).collect()
     }
 }
@@ -140,12 +142,12 @@ impl Platform {
             if (r != CL_SUCCESS && r != CL_DEVICE_NOT_FOUND) || n == 0 {
                 return Vec::new();
             }
-            let mut ids = vec![std::ptr::null_mut(); n as usize];
-            if (cl.clGetDeviceIDs)(self.0, ty, n, ids.as_mut_ptr(), std::ptr::null_mut())
-                != CL_SUCCESS
-            {
+            let mut ids = Vec::with_capacity(n as usize);
+            let mut written = 0u32;
+            if (cl.clGetDeviceIDs)(self.0, ty, n, ids.as_mut_ptr(), &mut written) != CL_SUCCESS {
                 return Vec::new();
             }
+            ids.set_len(written.min(n) as usize);
             ids.into_iter().map(Device).collect()
         }
     }
