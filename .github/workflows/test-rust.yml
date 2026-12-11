@@ -33,7 +33,10 @@ jobs:
           workspaces: rust
       - name: install libuv (C++ oracle dependency)
         if: matrix.ffi == '1'
-        run: sudo apt-get update && sudo apt-get install -y libuv1-dev par2
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/azure-cli.list /etc/apt/sources.list.d/azure-cli.sources /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y libuv1-dev par2
       - name: cargo test --workspace (with C++ oracle)
         if: matrix.ffi == '1'
         run: cargo test --workspace --all-targets
@@ -77,7 +80,10 @@ jobs:
         with:
           workspaces: rust
       # par2 = the independent verifier (par2cmdline e2e tests)
-      - run: sudo apt-get update && sudo apt-get install -y par2
+      - run: |
+          sudo rm -f /etc/apt/sources.list.d/azure-cli.list /etc/apt/sources.list.d/azure-cli.sources /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y par2
       - run: cargo test -p parpar-hasher -p parpar-gf16 -p parpar-backend -p parpar-ocl -p parpar-e2e-native
         working-directory: rust
       # pure e2e on real ARM: NEON method invariance + par2cmdline repair
@@ -141,7 +147,10 @@ jobs:
         run: npm install
         continue-on-error: true
       # the FFI oracle build (parpar-sys) needs libuv headers
-      - run: sudo apt-get update && sudo apt-get install -y libuv1-dev par2
+      - run: |
+          sudo rm -f /etc/apt/sources.list.d/azure-cli.list /etc/apt/sources.list.d/azure-cli.sources /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y libuv1-dev par2
       - name: cargo test --workspace
         env:
           PARPAR_FFI_BIN: ${{ github.workspace }}/rust/target/release/parpar
@@ -172,7 +181,8 @@ jobs:
         run: |
           mkdir -p /tmp/qemu-user/root
           cd /tmp/qemu-user
-          sudo apt-get update
+          sudo rm -f /etc/apt/sources.list.d/azure-cli.list /etc/apt/sources.list.d/azure-cli.sources /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          sudo apt-get -o Acquire::Retries=3 update
           apt-get download qemu-user
           dpkg-deb -x qemu-user_*.deb root
       - name: aarch64 NEON/CLMul/SHA3 tests
@@ -220,7 +230,10 @@ jobs:
           mkdir -p /tmp/sde
           tar -xJf /tmp/sde.tar.xz --strip-components=1 -C /tmp/sde
       # the differential test's dev-dep oracle (parpar-sys) needs libuv
-      - run: sudo apt-get update && sudo apt-get install -y libuv1-dev par2
+      - run: |
+          sudo rm -f /etc/apt/sources.list.d/azure-cli.list /etc/apt/sources.list.d/azure-cli.sources /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y libuv1-dev par2
       - name: run test binaries under SDE
         run: |
           cargo test -p parpar-gf16 --no-run
