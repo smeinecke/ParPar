@@ -36,7 +36,7 @@ jobs:
           CC_host: cc
           CXX_host: c++
       - run: xz -9e --lzma2 nexe/parpar -c > parpar.xz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           path: ./parpar.xz
           name: parpar-${{ github.ref_name }}-linux-static-aarch64.xz
