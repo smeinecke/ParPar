@@ -8,4 +8,4 @@ description = "Cross-platform native-pipeline e2e tests (no FFI, no C++ toolchai
 [dependencies]
 parpar = { path = "../parpar", default-features = false }
 parpar-gf16 = { path = "../parpar-gf16" }
-sha2 = "0.10.9"
+sha2 = "0.11.3"
