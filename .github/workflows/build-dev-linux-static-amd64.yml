@@ -12,7 +12,7 @@ jobs:
       BUILD_STATIC: '--fully-static'
       BUILD_NO_LTO: 1   # the MUSL setup doesn't support linker plugins
     steps:
-      - uses: actions/setup-python@v4
+      - uses: actions/setup-python@v7
         id: py
         with:
           python-version: '3.9' # workaround "cannot import name 'Mapping' from 'collections'" error

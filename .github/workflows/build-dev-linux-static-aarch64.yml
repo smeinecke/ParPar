@@ -19,7 +19,7 @@ jobs:
           curl http://musl.cc/aarch64-linux-musl-cross.tgz | tar zxf -
           echo "CC=`pwd`/aarch64-linux-musl-cross/bin/aarch64-linux-musl-cc" >> $GITHUB_ENV
           echo "CXX=`pwd`/aarch64-linux-musl-cross/bin/aarch64-linux-musl-c++" >> $GITHUB_ENV
-      - uses: actions/setup-python@v4
+      - uses: actions/setup-python@v7
         id: py
         with:
           python-version: '3.9' # workaround "cannot import name 'Mapping' from 'collections'" error
