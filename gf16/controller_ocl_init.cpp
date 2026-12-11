@@ -1512,10 +1512,10 @@ bool PAR2ProcOCL::setup_kernels(Galois16OCLMethods method, unsigned targetInputB
 			unsigned tableSize = method == GF16OCL_LOOKUP_HALF ? 512 : 1024;
 			if(method == GF16OCL_LOOKUP_GRP2) tableSize *= 2;
 			while(1) {
-				groupIterations = (unsigned)round_down_pow2(
-					(deviceLocalSize - static_cast<size_t>(inputBatchSize)*tableSize)
-					/ (static_cast<size_t>(sizePerWorkGroup) * inputBatchSize)
-				);
+				size_t tableBytes = static_cast<size_t>(inputBatchSize)*tableSize;
+				size_t groupBytes = static_cast<size_t>(sizePerWorkGroup) * inputBatchSize;
+				size_t cacheBytes = deviceLocalSize > tableBytes ? deviceLocalSize - tableBytes : 0;
+				groupIterations = (unsigned)round_down_pow2(cacheBytes / groupBytes);
 				if(groupIterations < 1 && deviceLocalSize >= 8192) {
 					// maybe the workgroup is too big
 					if(wgSize > 256) {
