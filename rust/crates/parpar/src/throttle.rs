@@ -32,6 +32,7 @@ struct State {
     debt: i64,
     debt_time: Option<Instant>,
     cancelled: bool,
+    flush_seq: u64,
 }
 
 pub struct ThrottleQueue {
@@ -73,6 +74,7 @@ impl ThrottleQueue {
                 debt: 0,
                 debt_time: None,
                 cancelled: false,
+                flush_seq: 0,
             }),
             cv: Condvar::new(),
         }
@@ -114,11 +116,23 @@ impl ThrottleQueue {
             Kind::Delay { wait_time } => {
                 // JS: every request queued for waitTime; cancelled -> true
                 if *wait_time > 0.0 && !st.cancelled {
-                    let (st2, _t) = self
-                        .cv
-                        .wait_timeout(st, Duration::from_millis(*wait_time as u64))
-                        .unwrap();
-                    (st2.cancelled, ReadDone)
+                    let delay = Duration::from_millis(*wait_time as u64);
+                    let start = Instant::now();
+                    let flush_seq = st.flush_seq;
+                    let mut st = st;
+                    loop {
+                        if st.cancelled {
+                            return (true, ReadDone);
+                        }
+                        if st.flush_seq != flush_seq {
+                            return (false, ReadDone);
+                        }
+                        let elapsed = start.elapsed();
+                        if elapsed >= delay {
+                            return (false, ReadDone);
+                        }
+                        st = self.cv.wait_timeout(st, delay - elapsed).unwrap().0;
+                    }
                 } else {
                     (st.cancelled, ReadDone)
                 }
@@ -216,6 +230,7 @@ impl ThrottleQueue {
         st.queue.clear();
         st.debt = 0;
         st.debt_time = None;
+        st.flush_seq += 1;
         self.cv.notify_all();
     }
 }
