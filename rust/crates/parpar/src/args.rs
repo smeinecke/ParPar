@@ -1125,6 +1125,16 @@ pub struct CliConfig {
     /// resolves its device name first (the resolved ids are what `--opencl`
     /// entries inherit).
     pub opencl_global: OclDeviceSpec,
+    /// First numeric-spec validation error (input-slices/recovery-slices/
+    /// slices-per-file etc.), captured rather than returned. JS performs
+    /// these validations inside the continuation after input-file lists are
+    /// loaded, so they must lose to input-list errors - the CLI emits this
+    /// after `resolve_input_files`, not during argument parsing.
+    pub deferred_spec_error: Option<String>,
+    /// JS validates `--recovery-exponents` conflicts after hash methods but
+    /// before input-file lists load, so the error is captured here and
+    /// emitted by the CLI at that sequence point rather than during parsing.
+    pub expo_conflict_error: Option<String>,
 }
 
 /// `recurse` tri-state: par2gen treats `true` as unlimited recursion,
@@ -1235,7 +1245,10 @@ pub fn parse_cli(argv: &[String]) -> Result<CliConfig, String> {
         _ => String::new(),
     };
 
-    // recovery-exponents conflicts
+    // recovery-exponents conflicts: captured, not returned - JS runs this
+    // check after hash-method validation and before input-file lists load
+    // (bin/parpar.js line 448), both of which are post-parse phases here
+    let mut expo_conflict_error = None;
     if a.get("recovery-exponents")
         .map(|v| v.truthy())
         .unwrap_or(false)
@@ -1251,14 +1264,18 @@ pub fn parse_cli(argv: &[String]) -> Result<CliConfig, String> {
             "recovery-files",
         ] {
             if a.get(conflict).map(|v| v.truthy()).unwrap_or(false) {
-                return Err(format!(
+                expo_conflict_error = Some(format!(
                     "`--recovery-exponents` cannot be used with `--{}`",
                     conflict
                 ));
+                break;
             }
         }
-        if !a.get("noindex").map(|v| v.truthy()).unwrap_or(false) {
-            return Err("`--recovery-exponents` cannot be used with `--noindex`".into());
+        if expo_conflict_error.is_none()
+            && !a.get("noindex").map(|v| v.truthy()).unwrap_or(false)
+        {
+            expo_conflict_error =
+                Some("`--recovery-exponents` cannot be used with `--noindex`".into());
         }
     }
 
@@ -1314,6 +1331,20 @@ pub fn parse_cli(argv: &[String]) -> Result<CliConfig, String> {
     let mut output_first_file_slices_rounding = None;
     let mut critical_redundancy: Option<CriticalRedundancy> = None;
 
+    // numeric spec validation errors are captured in first-spec-error rather
+    // than returned: JS runs all of this inside the continuation after
+    // input-file lists load, so input-list errors must win. Downstream logic
+    // keeps going with fallback values - harmless, since the CLI errors out
+    // before any of it is used.
+    let mut first_spec_error: Option<String> = None;
+    let mut capture = |res: Result<String, String>| {
+        if let Err(e) = res {
+            if first_spec_error.is_none() {
+                first_spec_error = Some(e);
+            }
+        }
+    };
+
     for (key, dst, rounding) in [
         ("recovery-slices", &mut recovery_slices, &mut None),
         ("min-recovery-slices", &mut min_recovery_slices, &mut None),
@@ -1330,9 +1361,13 @@ pub fn parse_cli(argv: &[String]) -> Result<CliConfig, String> {
         ),
     ] {
         if let Some(ArgVal::Str(val)) = a.get(key) {
-            let (expr, r) = parse_cli_spec(key, val, mult)?;
-            *dst = Some(expr);
-            *rounding = r;
+            match parse_cli_spec(key, val, mult) {
+                Ok((expr, r)) => {
+                    *dst = Some(expr);
+                    *rounding = r;
+                }
+                Err(e) => capture(Err(e)),
+            }
         }
     }
     // packet-redundancy: 'pow2'/'none' stay strings; else expr
@@ -1340,21 +1375,33 @@ pub fn parse_cli(argv: &[String]) -> Result<CliConfig, String> {
         if val == "pow2" || val == "none" {
             critical_redundancy = Some(CriticalRedundancy::Named(val.clone()));
         } else {
-            let (expr, _) = parse_cli_spec("packet-redundancy", val, mult)?;
-            critical_redundancy = Some(CriticalRedundancy::Expr(expr));
+            match parse_cli_spec("packet-redundancy", val, mult) {
+                Ok((expr, _)) => critical_redundancy = Some(CriticalRedundancy::Expr(expr)),
+                Err(e) => capture(Err(e)),
+            }
         }
     }
 
     // input-slices (required, checked above)
     let input_slice_def = match a.get("input-slices") {
-        Some(v) => parse_size_or_num("input-slices", SpecInput::from(v), mult)?,
+        Some(v) => match parse_size_or_num("input-slices", SpecInput::from(v), mult) {
+            Ok(t) => t,
+            Err(e) => {
+                capture(Err(e));
+                SpecTerm {
+                    unit: SpecUnit::Count,
+                    value: 0.0,
+                    scale: 1.0,
+                }
+            }
+        },
         _ => unreachable!(),
     };
     if input_slice_def.unit == SpecUnit::Count && input_slice_def.value > 32768.0 {
-        return Err(format!(
+        capture(Err(format!(
             "Invalid number (>32768) of input slices requested. Perhaps you meant `--input-slices={}b` instead?",
             compat::fmt_num(input_slice_def.value)
-        ));
+        )));
     }
 
     let mut min_slice_size = None;
@@ -1364,7 +1411,10 @@ pub fn parse_cli(argv: &[String]) -> Result<CliConfig, String> {
         ("max-input-slices", &mut max_slice_size),
     ] {
         if let Some(v) = a.get(e) {
-            *dst = Some(parse_size_or_num(e, SpecInput::from(v), mult)?);
+            match parse_size_or_num(e, SpecInput::from(v), mult) {
+                Ok(t) => *dst = Some(t),
+                Err(err) => capture(Err(err)),
+            }
         }
     }
     if input_slice_def.unit == SpecUnit::Bytes
@@ -1471,9 +1521,15 @@ pub fn parse_cli(argv: &[String]) -> Result<CliConfig, String> {
     if let Some(ArgVal::Arr(list)) = a.get("opencl") {
         let mut devs = Vec::new();
         for spec in list {
-            let m = parse_opencl_list_entry(spec)?;
-            let e = opencl_map(&m)?;
-            devs.push(opencl_opts.extend(&e));
+            // malformed-spec errors defer like the numeric spec errors: JS
+            // parses these inside the post-input-list continuation
+            match parse_opencl_list_entry(spec) {
+                Ok(m) => {
+                    let e = opencl_map(&m)?;
+                    devs.push(opencl_opts.extend(&e));
+                }
+                Err(e) => capture(Err(e)),
+            }
         }
         ppo.opencl_devices = Some(devs);
     } else if opencl_opts.ratio.is_some() {
@@ -1543,6 +1599,8 @@ pub fn parse_cli(argv: &[String]) -> Result<CliConfig, String> {
         opencl_global: opencl_opts,
         argv: argv_p,
         ppo,
+        deferred_spec_error: first_spec_error,
+        expo_conflict_error,
     })
 }
 
@@ -1581,6 +1639,8 @@ impl CliConfig {
             md5_method: None,
             ascii_charset: "utf-8".into(),
             opencl_global: OclDeviceSpec::default(),
+            deferred_spec_error: None,
+            expo_conflict_error: None,
         }
     }
 
@@ -1953,7 +2013,9 @@ mod tests {
     fn required_and_conflicts() {
         let e = parse_cli(&argv(&["-o", "x"])).unwrap_err();
         assert_eq!(e, "Values for `out` and `input-slices` are required");
-        let e = parse_cli(&argv(&[
+        // conflict errors are captured for deferred emission (JS ordering:
+        // after hash methods, before input-file list loading)
+        let cfg = parse_cli(&argv(&[
             "-o",
             "x",
             "-s",
@@ -1963,13 +2025,13 @@ mod tests {
             "--recovery-slices",
             "10",
         ]))
-        .unwrap_err();
+        .unwrap();
         assert_eq!(
-            e,
-            "`--recovery-exponents` cannot be used with `--recovery-slices`"
+            cfg.expo_conflict_error.as_deref(),
+            Some("`--recovery-exponents` cannot be used with `--recovery-slices`")
         );
         // exponents + explicit --noindex
-        let e = parse_cli(&argv(&[
+        let cfg = parse_cli(&argv(&[
             "-o",
             "x",
             "-s",
@@ -1978,8 +2040,11 @@ mod tests {
             "1,2",
             "--noindex",
         ]))
-        .unwrap_err();
-        assert_eq!(e, "`--recovery-exponents` cannot be used with `--noindex`");
+        .unwrap();
+        assert_eq!(
+            cfg.expo_conflict_error.as_deref(),
+            Some("`--recovery-exponents` cannot be used with `--noindex`")
+        );
         // exponents alone OK
         let cfg = parse_cli(&argv(&[
             "-o",
@@ -2007,8 +2072,10 @@ mod tests {
 
     #[test]
     fn input_slices_over_32768() {
-        let e = parse_cli(&argv(&["-o", "x", "-s", "40000"])).unwrap_err();
-        assert!(e.contains(">32768"));
+        // deferred: JS validates inside the post-input-list continuation
+        let cfg = parse_cli(&argv(&["-o", "x", "-s", "40000"])).unwrap();
+        let e = cfg.deferred_spec_error.as_deref().unwrap_or("");
+        assert!(e.contains(">32768"), "got: {}", e);
         assert!(e.contains("--input-slices=40000b"));
     }
 

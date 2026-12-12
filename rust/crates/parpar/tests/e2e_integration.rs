@@ -22,6 +22,10 @@ use parpar::par2::GF_METHODS;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+/// Several CLI subprocess tests churn fixed /tmp dirs; serialize them
+/// against each other (the harness runs tests on parallel threads).
+static CLI_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn method_invariance() {
     let dir = std::env::temp_dir().join("e2e_method_inv");
@@ -487,11 +491,93 @@ fn cli_too_many_recovery_slices_rejected() {
 /// CLI-level error parity vs the JS CLI: identical exit codes and stderr
 /// for missing files, bad specs, unknown flags. Skips without node.
 #[test]
+/// Error precedence across validation phases (JS order: methods ->
+/// exponent conflicts -> input-file lists -> numeric spec validation ->
+/// scanning). Each pair triggers two independent errors at once; the one
+/// earlier in the JS sequence must win.
+#[test]
+fn cli_error_precedence_pairs() {
+    let _ser = CLI_TEST_MUTEX.lock().unwrap();
+    let rust_bin = PathBuf::from(env!("CARGO_BIN_EXE_parpar"));
+    let dir = std::env::temp_dir().join("e2e_precedence");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("in")).unwrap();
+    std::fs::write(dir.join("in/a.bin"), vec![0x61u8; 100]).unwrap();
+
+    // (extra args, use nonexistent scan target, expected error fragment)
+    let cases: Vec<(Vec<&str>, bool, &str)> = vec![
+        // bad method beats bad recovery spec
+        (
+            vec!["-r", "bogus!", "--hash-method", "zzbad"],
+            false,
+            "Unknown method",
+        ),
+        // bad method beats exponent conflict
+        (
+            vec!["--recovery-exponents", "1,2", "-r", "2", "--hash-method", "zzbad"],
+            false,
+            "Unknown method",
+        ),
+        // exponent conflict beats bad recovery spec value
+        (
+            vec!["--recovery-exponents", "1,2", "-r", "bogus!"],
+            false,
+            "cannot be used with `--recovery-slices`",
+        ),
+        // exponent conflict beats missing input list
+        (
+            vec!["--recovery-exponents", "1,2", "-r", "2", "-i", "nosuchlist.txt"],
+            false,
+            "cannot be used with `--recovery-slices`",
+        ),
+        // missing input list beats bad recovery spec
+        (
+            vec!["-r", "bogus!", "-i", "nosuchlist.txt"],
+            false,
+            "ENOENT",
+        ),
+        // bad recovery spec beats scan failure
+        (
+            vec!["-r", "bogus!"],
+            true,
+            "Invalid value specified for `recovery-slices`",
+        ),
+    ];
+    for (extra, noscan, expect) in cases {
+        // re-create per case: other parallel tests churn /tmp heavily
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        std::fs::write(dir.join("in/a.bin"), vec![0x61u8; 100]).unwrap();
+        let mut argv: Vec<String> = ["-q", "-O", "-o", "out", "-s", "1K"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        argv.push(if noscan { "nodirxyz/".into() } else { "in/".into() });
+        argv.extend(extra.iter().map(|s| s.to_string()));
+        let out = std::process::Command::new(&rust_bin)
+            .args(&argv)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{:?}: rc", argv);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains(expect),
+            "{:?}: expected '{}' in stderr, got: {}",
+            argv,
+            expect,
+            err
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// JS validates hash/md5 method names at CLI startup (bin/parpar.js
 /// lines 441-446), before input lists load or files are scanned. When both
 /// the method and the inputs are invalid, the method error must win.
 #[test]
 fn cli_method_validation_precedes_input_scan() {
+    let _ser = CLI_TEST_MUTEX.lock().unwrap();
     let rust_bin = PathBuf::from(env!("CARGO_BIN_EXE_parpar"));
     let dir = std::env::temp_dir().join("e2e_methorder");
     let _ = std::fs::remove_dir_all(&dir);

@@ -180,6 +180,11 @@ fn run(mut cfg: args::CliConfig) -> std::result::Result<(), String> {
     if let Some(m) = &cfg.md5_method {
         par2::method_num(par2::OUTHASH_METHODS, m)?;
     }
+    // JS validates recovery-exponents conflicts after the hash methods but
+    // before input-file lists load (bin/parpar.js line 448)
+    if let Some(e) = cfg.expo_conflict_error.take() {
+        return Err(e);
+    }
     // resolve --input-file/--input-file0 sources (stdin read once, on demand)
     let mut stdin_read = false;
     cfg.resolve_input_files(|| {
@@ -192,6 +197,12 @@ fn run(mut cfg: args::CliConfig) -> std::result::Result<(), String> {
             .map_err(|e| e.to_string())?;
         Ok(buf)
     })?;
+    // numeric spec validation (slice/recovery spec parsing) happens in JS
+    // inside the continuation after the input lists are read, so these
+    // errors are emitted only now (bin/parpar.js line 525+)
+    if let Some(e) = cfg.deferred_spec_error.take() {
+        return Err(e);
+    }
 
     // deferred OpenCL device-name resolution (JS does this inside ppo
     // construction, after the input lists). The platform list is only
