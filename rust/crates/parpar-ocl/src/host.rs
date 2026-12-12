@@ -494,8 +494,11 @@ impl OclBackend {
         self.dead = false;
     }
 
-    /// Port of setup_kernels for the Lookup family + By2. Log/Shuffle
-    /// methods are not offered upstream (availableMethods excludes them).
+    /// Port of setup_kernels for the Lookup family + By2 + Shuffle.
+    /// Log-family kernels are not ported: upstream they are unreachable in
+    /// practice (kernel invocation always fails with CL_INVALID_KERNEL_ARGS
+    /// due to the extra table arguments never matching the compiled kernel
+    /// signatures), so the CLI-level error is the faithful behavior.
     fn setup_kernels(&mut self, output_sequential: bool) -> Result<()> {
         let method = self.setup_method;
         let dev = &self.device_info;
@@ -568,7 +571,40 @@ impl OclBackend {
                 method_code = src::_OCL_METHOD_BY2;
                 ocl_ver_arg = "";
             }
-            Log | LogSmall | LogSmall2 | LogTiny | LogSmallLmem | LogTinyLmem | Shuffle => {
+            Shuffle => {
+                ocl_ver_arg = "-cl-std=CL1.1";
+                info_short_vec = 2; // currently only implemented for 32-bit on GPUs
+                thread_word_size = info_short_vec as usize * 4; // process two words, so double per thread word size
+                size_per_wg = thread_word_size * wg_size;
+                // upstream TODO: compute ideal iteration count
+                loop {
+                    group_iters = round_down_pow2(device_local / (size_per_wg * input_batch));
+                    if group_iters < 1 && device_local >= 2048 {
+                        // try reducing workgroup if too large
+                        if wg_size > 256 {
+                            wg_size = 256;
+                            size_per_wg = thread_word_size * wg_size;
+                            continue;
+                        }
+                        // try reducing input batch size
+                        if input_batch > 2 {
+                            input_batch = 2;
+                            continue;
+                        }
+                        // try reducing workgroup again
+                        if wg_size > 64 {
+                            wg_size = 64;
+                            size_per_wg = thread_word_size * wg_size;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                kernel_code = src::_OCL_KERNEL_CACHELUT;
+                kernel_funcs = None;
+                method_code = src::_OCL_METHOD_SHUFFLE;
+            }
+            Log | LogSmall | LogSmall2 | LogTiny | LogSmallLmem | LogTinyLmem => {
                 return Err(BackendError::new(format!(
                     "OpenCL method {} is not supported",
                     method.name()

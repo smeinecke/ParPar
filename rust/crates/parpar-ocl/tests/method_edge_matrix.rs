@@ -26,7 +26,7 @@ fn ocl_method_edge_matrix_matches_scalar() {
         .enumerate()
         .find_map(|(pi, p)| (!p.devices.is_empty()).then_some((pi as i32, 0i32)))
         .unwrap();
-    let methods = [1, 2, 3, 4, 5, 6, 14];
+    let methods = [1, 2, 3, 4, 5, 6, 7, 14];
     let cases = [
         (2usize, 1usize, &[1usize][..], &[2usize][..]),
         (4, 3, &[1, 2, 4], &[4, 3, 1]),
