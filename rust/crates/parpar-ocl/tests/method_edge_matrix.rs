@@ -69,13 +69,8 @@ fn ocl_method_edge_matrix_matches_scalar() {
                 }
             }
             for (i, data) in inputs.iter().enumerate() {
-                loop {
-                    match be.can_add() {
-                        parpar_backend::composite::CanAdd::Full => {
-                            std::thread::sleep(std::time::Duration::from_millis(1))
-                        }
-                        _ => break,
-                    }
+                while be.can_add() == parpar_backend::composite::CanAdd::Full {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 be.add_input(data, i as u16, false)
                     .unwrap_or_else(|e| panic!("method {method} slice {slice} add {i}: {e}"));
