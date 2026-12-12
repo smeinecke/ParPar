@@ -28,10 +28,11 @@ const HEAD_READ: usize = 16384;
 #[derive(Debug, Clone, Default)]
 pub struct FileInfo {
     /// The path as passed/readdir-joined (display names derive later).
-    /// May be lossy for non-UTF-8 names - use fs_path() for syscalls.
+    /// Like Node's UTF-8 strings, non-UTF-8 names are lossy here.
     pub name: String,
-    /// Raw path for filesystem access when `name` was lossy-derived from
-    /// a non-UTF-8 readdir entry (JS handles raw bytes; String can't).
+    /// Filesystem path corresponding to `name`. Kept as a PathBuf so the
+    /// file reading stages avoid repeated string-to-path conversion; it is
+    /// not a mechanism for preserving non-UTF-8 names (Node does not either).
     pub fs_path: Option<std::path::PathBuf>,
     /// Set by the displayNameFormat pass in the solver stage.
     pub display_name: Option<String>,
@@ -217,9 +218,8 @@ enum ScanResult {
     Skip,
 }
 
-/// The per-file stat+read waterfall. `fs_path` is the raw filesystem
-/// path; `path` is the display name stored in FileInfo (may be lossy
-/// for non-UTF-8 readdir entries - JS uses raw bytes for both).
+/// The per-file stat+read waterfall. `fs_path` is the filesystem path;
+/// `path` is the display name stored in FileInfo.
 fn scan_one(
     fs_path: &std::path::Path,
     path: &str,
@@ -255,10 +255,13 @@ fn scan_one(
                 Ok(e) => e,
                 Err(e) => return Err(io_err(&e, "scandir", Some(path))),
             };
-            // raw path for syscalls; lossy string for the display name
-            let raw = fs_path.join(ent.file_name());
+            // Node represents readdir entries as UTF-8 strings with
+            // replacement characters and uses those same strings for the
+            // subsequent stat/open calls. Mirror that exactly rather than
+            // preserving raw Unix bytes only for recursively discovered
+            // files (direct argv is lossy as well).
             let child = node_path_join(path, &ent.file_name().to_string_lossy());
-            kids.push((raw, child, recurse.next()));
+            kids.push((std::path::PathBuf::from(&child), child, recurse.next()));
         }
         return Ok(ScanResult::Children(kids));
     }

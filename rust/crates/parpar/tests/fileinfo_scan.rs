@@ -143,6 +143,26 @@ fn scan_errors() {
     assert_eq!(err, fx["error"].as_str().unwrap());
 }
 
+/// Non-UTF-8 readdir entries follow Node's UTF-8 replacement semantics:
+/// the lossy name, not the raw Unix bytes, is used for subsequent syscalls.
+/// This intentionally fails with ENOENT just like the JS scanner; accepting
+/// the raw path here would be inconsistent with direct argv handling.
+#[test]
+fn non_utf8_readdir_entry_uses_lossy_path() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let dir = std::env::temp_dir().join(format!("fi_nonutf8_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let raw_name = std::ffi::OsString::from_vec(b"bad\xfffile.bin".to_vec());
+    std::fs::write(dir.join(&raw_name), b"x").unwrap();
+
+    let input = dir.to_string_lossy().into_owned();
+    let err = file_info(&[input], Recurse::All, false, 1, None).unwrap_err();
+    assert!(err.contains("ENOENT"), "{err}");
+    assert!(err.contains("bad\u{fffd}file.bin"), "{err}");
+}
+
 /// The `path.join` normalization used for readdir children.
 #[test]
 fn join_dir_norm() {
