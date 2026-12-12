@@ -410,6 +410,41 @@ fn cli_many_volumes_raises_fd_limit_like_node() {
     assert!(volumes > 64, "expected many output volumes, got {volumes}");
 }
 
+/// RLIMIT_FSIZE must not kill the process: Node ignores SIGXFSZ during
+/// platform init, so hitting the file-size cap surfaces as write errors
+/// instead of a fatal signal. The JS CLI additionally swallows the
+/// short writes entirely (it never checks bytesWritten) - a silent
+/// corruption bug not replicated here; Rust must at least exit through
+/// the normal error path (exit 1) rather than dying by signal.
+#[cfg(unix)]
+#[test]
+fn cli_filesize_limit_does_not_kill_process() {
+    let rust_bin = PathBuf::from(env!("CARGO_BIN_EXE_parpar"));
+    let dir = std::env::temp_dir().join("e2e_sigxfsz");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("in")).unwrap();
+    std::fs::write(dir.join("in/a.bin"), vec![0x61u8; 8000]).unwrap();
+
+    let script = format!(
+        "ulimit -Sf 4; exec '{}' -q -O -o out -s 1K -r 3 in/",
+        rust_bin.to_string_lossy().replace('\'', "'\\''")
+    );
+    let out = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    // exit 1 through the EFBIG error path - never a signal death (None
+    // means killed by signal; 25 is SIGXFSZ)
+    assert_eq!(out.status.code(), Some(1), "status: {:?} stderr: {}", out.status, String::from_utf8_lossy(&out.stderr));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("EFBIG"),
+        "missing EFBIG error: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// `-r 65535` must fail: the solver only bounds count+offset at 65535, but
 /// the GF backend itself rejects more than 65534 recovery outputs (C++
 /// GfProc::SetRecoverySlices). The JS CLI dies on an uncaught exception

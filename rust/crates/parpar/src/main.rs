@@ -101,9 +101,25 @@ fn raise_fd_limit() {
     }
 }
 
+/// Node ignores SIGXFSZ during platform init (libuv/src/unix/process.c
+/// uv__process_init or node::PlatformInit) so that hitting RLIMIT_FSIZE
+/// surfaces as write errors instead of killing the process. Mirror it:
+/// the default disposition terminates the process mid-write with no
+/// diagnostic at all.
+#[cfg(unix)]
+fn ignore_sigxfsz() {
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = libc::SIG_IGN;
+        libc::sigaction(libc::SIGXFSZ, &sa, std::ptr::null_mut());
+    }
+}
+
 fn main() {
     #[cfg(unix)]
     raise_fd_limit();
+    #[cfg(unix)]
+    ignore_sigxfsz();
     let args: Vec<String> = std::env::args_os().skip(1).map(|s| os_arg(&s)).collect();
     // dev-only scaffold until the pipeline lands
     if args.first().map(|s| s.as_str()) == Some("selftest") {
