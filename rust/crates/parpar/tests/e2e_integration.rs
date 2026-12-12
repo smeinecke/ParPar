@@ -705,6 +705,93 @@ fn cli_stdout_epipe_completes_generation() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Scan error selection in JS is a timing artifact of the async scanner,
+/// but empirically stable: scan levels of 1-2 entries report the LAST
+/// failing entry (completion order), levels of 3+ report the FIRST (the
+/// series aborts once a later file starts after the first error). Directory
+/// children scan in libuv's alphasort order, not raw readdir order.
+#[test]
+fn cli_scan_error_selection_matches_js() {
+    let _ser = CLI_TEST_MUTEX.lock().unwrap();
+    let rust_bin = PathBuf::from(env!("CARGO_BIN_EXE_parpar"));
+    let dir = std::env::temp_dir().join("e2e_scanorder");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("in")).unwrap();
+    std::fs::write(dir.join("in/ok.bin"), vec![0x61u8; 100]).unwrap();
+
+    // (inputs, expected failing path in the error)
+    let cases: Vec<(Vec<&str>, &str)> = vec![
+        // two failing inputs: the later one is reported
+        (vec!["m1", "m2"], "m2"),
+        (vec!["m2", "m1"], "m1"),
+        // three or more: the first is reported
+        (vec!["m1", "m2", "m3"], "m1"),
+        (vec!["m3", "m2", "m1"], "m3"),
+        // mixed valid/invalid still reports the first failure for n>=3
+        (vec!["in/ok.bin", "m1", "m2"], "m1"),
+        (vec!["in/ok.bin", "m1"], "m1"),
+    ];
+    for (inputs, expect_path) in cases {
+        let mut argv: Vec<String> = ["-q", "-O", "-o", "out", "-s", "1K", "-r", "2"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        argv.extend(inputs.iter().map(|s| s.to_string()));
+        let out = std::process::Command::new(&rust_bin)
+            .args(&argv)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{:?}: rc", argv);
+        let err = String::from_utf8_lossy(&out.stderr);
+        let expect = format!("stat '{}", expect_path);
+        assert!(
+            err.contains(&expect),
+            "{:?}: expected '{}' in stderr, got: {}",
+            argv,
+            expect,
+            err
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// libuv's uv_fs_scandir sorts entries with alphasort, so recursive scans
+/// process directory children in byte order regardless of creation order.
+/// This drives both scan ordering and scan error selection.
+#[test]
+fn cli_scan_readdir_sorted() {
+    let _ser = CLI_TEST_MUTEX.lock().unwrap();
+    let rust_bin = PathBuf::from(env!("CARGO_BIN_EXE_parpar"));
+    let dir = std::env::temp_dir().join("e2e_scansort");
+    let _ = std::fs::remove_dir_all(&dir);
+    // create in reverse-alphabetical order so raw readdir != sorted order
+    std::fs::create_dir_all(dir.join("d")).unwrap();
+    std::fs::write(dir.join("d/zeta.bin"), vec![0x7a; 64]).unwrap();
+    std::fs::write(dir.join("d/alpha.bin"), vec![0x61; 64]).unwrap();
+    std::fs::write(dir.join("d/mid.bin"), vec![0x6d; 64]).unwrap();
+
+    // two bad entries created reverse-alphabetical: zbad before abad.
+    // sorted scan order is abad,zbad -> n=2 rule reports the LAST (zbad)
+    std::fs::create_dir_all(dir.join("bad")).unwrap();
+    std::os::unix::fs::symlink("nowhere", dir.join("bad/zbad")).unwrap();
+    std::os::unix::fs::symlink("nowhere", dir.join("bad/abad")).unwrap();
+
+    let out = std::process::Command::new(&rust_bin)
+        .args(["-q", "-O", "-o", "out", "-s", "1K", "-r", "2", "-R", "bad/"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("zbad"),
+        "expected zbad (last in sorted order) reported, got: {}",
+        err
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// JS validates hash/md5 method names at CLI startup (bin/parpar.js
 /// lines 441-446), before input lists load or files are scanned. When both
 /// the method and the inputs are invalid, the method error must win.

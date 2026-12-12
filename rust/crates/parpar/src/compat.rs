@@ -325,7 +325,7 @@ pub fn errno_info(errno: i32) -> (&'static str, &'static str) {
         31 => ("EMLINK", "too many links"),
         36 => ("ENAMETOOLONG", "name too long"),
         39 => ("ENOTEMPTY", "directory not empty"),
-        40 => ("ELOOP", "too many levels of symbolic links"),
+        40 => ("ELOOP", "too many symbolic links encountered"),
         122 => ("EDQUOT", "disk quota exceeded"),
         _ => ("EIO", "i/o error"),
     }

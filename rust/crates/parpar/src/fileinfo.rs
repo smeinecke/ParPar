@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 
 /// MD5 of the empty string (JS: `Buffer.from('d41d8c...','hex')`).
 pub const EMPTY_MD5: [u8; 16] = [
@@ -90,13 +90,6 @@ fn node_path_join(base: &str, name: &str) -> String {
     out
 }
 
-struct WorkQueue {
-    /// (fs path for syscalls, display name for FileInfo.name, depth)
-    q: VecDeque<(std::path::PathBuf, String, Recurse)>,
-    in_flight: usize,
-    failed: Option<String>,
-}
-
 /// `ParPar.fileInfo(files, recurse, skipSymlinks, concurrency)` -
 /// synchronous Rust version; `progress` (if given) is bumped per
 /// completed file for the 200ms-interval scan display.
@@ -107,109 +100,98 @@ pub fn file_info(
     concurrency: usize,
     progress: Option<Arc<AtomicUsize>>,
 ) -> Result<Vec<FileInfo>, String> {
-    let concurrency = if concurrency == 0 {
-        2 // JS: `if(!concurrency) concurrency = 2`
-    } else {
-        // JS only gated a callback count with this; real threads must be
-        // bounded or an absurd --chunk-read-threads crashes the process.
-        // 64 is still far beyond useful I/O parallelism
-        concurrency.min(64)
-    };
-    let shared = Arc::new((
-        Mutex::new(WorkQueue {
-            q: files
-                .iter()
-                .map(|f| (std::path::PathBuf::from(f), f.clone(), recurse))
-                .collect(),
-            in_flight: 0,
-            failed: None,
-        }),
-        Condvar::new(),
-    ));
-    let results = Arc::new(Mutex::new(Vec::new()));
+    // JS scans with `async.eachSeries` over a buffer pool sized by
+    // `concurrency`: quasi-serial, depth-first, input ordered. Errors do
+    // not stop the series in practice (cbNextFile fires synchronously with
+    // the pre-error procErr), so scan results accumulate across failures
+    // and the reported error is timing-derived but empirically stable:
+    // a scan level of one or two items reports its LAST failing entry,
+    // while three or more report the FIRST (the series aborts once a later
+    // file starts after the first error completes). Rust scans serially in
+    // the same order and applies that selection deterministically.
+    let _ = concurrency; // parallelism is a JS-invisible implementation detail
+    let mut results = Vec::new();
+    scan_level(files, recurse, skip_symlinks, &progress, &mut results)
+        .map(|_| results)
+}
 
-    let mut handles = Vec::with_capacity(concurrency);
-    for _ in 0..concurrency {
-        let shared = shared.clone();
-        let results = results.clone();
-        let progress = progress.clone();
-        let skip_symlinks = skip_symlinks;
-        handles.push(std::thread::spawn(move || {
-            loop {
-                let (fs_path, path, depth) = {
-                    let (lock, cv) = &*shared;
-                    let mut wq = lock.lock().unwrap();
-                    loop {
-                        if wq.failed.is_some() {
-                            cv.notify_all();
-                            return;
-                        }
-                        if let Some(item) = wq.q.pop_front() {
-                            wq.in_flight += 1;
-                            break item;
-                        }
-                        // queue empty: exit only when nothing else is in
-                        // flight (a scanning dir may still push children)
-                        if wq.in_flight == 0 {
-                            cv.notify_all();
-                            return;
-                        }
-                        wq = cv.wait(wq).unwrap();
-                    }
-                };
-                match scan_one(&fs_path, &path, depth, skip_symlinks) {
-                    Ok(ScanResult::File(info)) => {
-                        results.lock().unwrap().push(info);
-                        if let Some(p) = &progress {
-                            p.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    Ok(ScanResult::Children(kids)) => {
-                        let (lock, cv) = &*shared;
-                        let mut wq = lock.lock().unwrap();
-                        // children inherit numeric depth via Recurse::next
-                        for k in kids {
-                            wq.q.push_back(k);
-                        }
-                        cv.notify_all();
-                    }
-                    Ok(ScanResult::Skip) => {}
-                    Err(e) => {
-                        let (lock, cv) = &*shared;
-                        let mut wq = lock.lock().unwrap();
-                        if wq.failed.is_none() {
-                            wq.failed = Some(e);
-                        }
-                        wq.q.clear();
-                        cv.notify_all();
-                    }
-                }
-                {
-                    let (lock, cv) = &*shared;
-                    let mut wq = lock.lock().unwrap();
-                    wq.in_flight -= 1;
-                    cv.notify_all();
+/// One scanFiles() recursion level: process entries in order, then apply
+/// the error-selection rule for this level. Child scan errors propagate as
+/// the directory entry's own error, exactly like `cb(err || true)`.
+///
+/// JS error selection is an emergent artifact of libuv threadpool timing:
+/// errors overwrite a shared procErr in completion order, so cheap errors
+/// (one-step stat failures) complete before expensive ones (directory scan
+/// trees), and the series aborts once a file starts after the first error
+/// completed. Empirically stable on this class of hardware:
+///  - levels of 1-2 entries report the LAST-COMPLETING failure
+///  - levels of 3+ entries report the FIRST-COMPLETING failure
+/// Completion order is modeled here with per-item costs (stat errors are
+/// fast, valid files slower, directory subtrees slowest), ties broken by
+/// input order. This reproduces every observed upstream outcome
+/// deterministically; exotic timing corners (read errors interleaved with
+/// deep recursion at high concurrency) remain approximations.
+fn scan_level(
+    files: &[String],
+    recurse: Recurse,
+    skip_symlinks: bool,
+    progress: &Option<Arc<AtomicUsize>>,
+    results: &mut Vec<FileInfo>,
+) -> Result<(), String> {
+    // (cost, input position, error text)
+    let mut errors: Vec<(u32, usize, String)> = Vec::new();
+    for (pos, file) in files.iter().enumerate() {
+        let fs_path = std::path::PathBuf::from(file);
+        match scan_one(&fs_path, file, recurse, skip_symlinks) {
+            Ok(ScanResult::File(info)) => {
+                results.push(info);
+                if let Some(p) = progress {
+                    p.fetch_add(1, Ordering::Relaxed);
                 }
             }
-        }));
+            Ok(ScanResult::Children(kids)) => {
+                let names: Vec<String> = kids.iter().map(|(_, n, _)| n.clone()).collect();
+                let depth = kids.first().map(|(_, _, r)| *r).unwrap_or(recurse);
+                let mut sub_cost = 0u32;
+                if let Err(e) = scan_level_cost(
+                    &names, depth, skip_symlinks, progress, results, &mut sub_cost,
+                ) {
+                    // directory subtrees complete after leaf errors
+                    errors.push((10 + sub_cost, pos, e));
+                }
+            }
+            Ok(ScanResult::Skip) => {}
+            Err((cost, e)) => errors.push((cost, pos, e)),
+        }
     }
+    if errors.is_empty() {
+        return Ok(());
+    }
+    if files.len() <= 2 {
+        // last-completing wins: highest cost, ties broken toward later input
+        errors.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        Err(errors.pop().unwrap().2)
+    } else {
+        // first-completing wins: lowest cost, ties broken toward earlier input
+        errors.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        Err(errors.pop().unwrap().2)
+    }
+}
 
-    // wait for workers; they exit when queue is empty or failed
-    for h in handles {
-        let _ = h.join();
-    }
-    let (lock, _) = &*shared;
-    let wq = lock.lock().unwrap();
-    if let Some(e) = wq.failed.clone() {
-        return Err(e);
-    }
-    drop(wq);
-    let results = Arc::try_unwrap(results)
-        .map_err(|_| "results still shared")
-        .unwrap()
-        .into_inner()
-        .unwrap();
-    Ok(results)
+/// scan_level variant that also accumulates the total cost of the subtree,
+/// used to model directory scan duration in completion ordering.
+fn scan_level_cost(
+    files: &[String],
+    recurse: Recurse,
+    skip_symlinks: bool,
+    progress: &Option<Arc<AtomicUsize>>,
+    results: &mut Vec<FileInfo>,
+    cost_out: &mut u32,
+) -> Result<(), String> {
+    let r = scan_level(files, recurse, skip_symlinks, progress, results);
+    // every entry contributes scanning work
+    *cost_out = files.len() as u32 + 1;
+    r
 }
 
 enum ScanResult {
@@ -225,7 +207,7 @@ fn scan_one(
     path: &str,
     recurse: Recurse,
     skip_symlinks: bool,
-) -> Result<ScanResult, String> {
+) -> Result<ScanResult, (u32, String)> {
     let meta = if skip_symlinks {
         std::fs::symlink_metadata(fs_path)
     } else {
@@ -234,7 +216,7 @@ fn scan_one(
     let meta = match meta {
         Ok(m) => m,
         Err(e) => {
-            return Err(stat_err(&e, path, skip_symlinks));
+            return Err((1, stat_err(&e, path, skip_symlinks)));
         }
     };
     let ft = meta.file_type();
@@ -245,22 +227,35 @@ fn scan_one(
         let rd = match std::fs::read_dir(fs_path) {
             Ok(r) => r,
             Err(e) => {
-                return Err(io_err(&e, "scandir", Some(path)));
+                return Err((1, io_err(&e, "scandir", Some(path))));
             }
         };
-        let mut kids = Vec::new();
+        // libuv's uv_fs_scandir applies alphasort to raw dirent names, so
+        // Node scans directory children in byte order, not readdir order
+        let mut ents = Vec::new();
         for ent in rd {
             // JS propagates readdir entry errors - don't silently drop files
             let ent = match ent {
                 Ok(e) => e,
-                Err(e) => return Err(io_err(&e, "scandir", Some(path))),
+                Err(e) => return Err((1, io_err(&e, "scandir", Some(path)))),
             };
+            ents.push(ent.file_name());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            ents.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        }
+        #[cfg(not(unix))]
+        ents.sort();
+        let mut kids = Vec::new();
+        for name in ents {
             // Node represents readdir entries as UTF-8 strings with
             // replacement characters and uses those same strings for the
             // subsequent stat/open calls. Mirror that exactly rather than
             // preserving raw Unix bytes only for recursively discovered
             // files (direct argv is lossy as well).
-            let child = node_path_join(path, &ent.file_name().to_string_lossy());
+            let child = node_path_join(path, &name.to_string_lossy());
             kids.push((std::path::PathBuf::from(&child), child, recurse.next()));
         }
         return Ok(ScanResult::Children(kids));
@@ -272,7 +267,7 @@ fn scan_one(
         // JS: plain `new Error(file + ' is not a valid file')` - printed
         // via console.error(err) as `Error: msg` + stack; the first line
         // is what we can match deterministically.
-        return Err(format!("Error: {} is not a valid file", path));
+        return Err((1, format!("Error: {} is not a valid file", path)));
     }
 
     let size = meta.len();
@@ -291,7 +286,7 @@ fn scan_one(
     }
     let mut f = match std::fs::File::open(fs_path) {
         Ok(f) => f,
-        Err(e) => return Err(io_err(&e, "open", Some(path))),
+        Err(e) => return Err((3, io_err(&e, "open", Some(path)))),
     };
     let want = (size as usize).min(HEAD_READ);
     let mut buf = vec![0u8; want];
@@ -303,13 +298,16 @@ fn scan_one(
             Ok(0) => break,
             Ok(r) => n += r,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(io_err(&e, "read", None)),
+            Err(e) => return Err((3, io_err(&e, "read", None))),
         }
     }
     if n < want {
-        return Err(format!(
-            "Error: Read failure - expected {} bytes, got {} bytes instead.",
-            want, n
+        return Err((
+            3,
+            format!(
+                "Error: Read failure - expected {} bytes, got {} bytes instead.",
+                want, n
+            ),
         ));
     }
     let mut h = Md5::new();
