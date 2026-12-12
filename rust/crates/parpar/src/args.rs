@@ -1771,20 +1771,28 @@ fn exec_out(cmd: &str) -> Result<Vec<u8>, String> {
             .args(["/d", "/s", "/c", cmd])
             .output()
     } else {
-        std::process::Command::new("sh").arg("-c").arg(cmd).output()
+        // Node's exec spawns `/bin/sh` by full path, which is also the
+        // shell's argv[0] and hence its error-message prefix
+        std::process::Command::new("/bin/sh").arg("-c").arg(cmd).output()
     };
     match out {
         Ok(o) => {
-            // Node caps exec stdout at maxBuffer (32 MiB here)
+            // Node caps exec stdout at maxBuffer (32 MiB here); the error is
+            // a RangeError with an ERR_CHILD_PROCESS_STDIO_MAXBUFFER code,
+            // printed by console.error as `<ctor> [<code>]: <message>` plus
+            // a (non-replicable) stack trace
             if o.stdout.len() > 32 * 1048576 {
-                return Err("stdout maxBuffer length exceeded".into());
+                return Err("RangeError [ERR_CHILD_PROCESS_STDIO_MAXBUFFER]: stdout maxBuffer length exceeded".into());
             }
             if !o.status.success() {
-                // Node reports "Command failed: <cmd>\n<stderr>"
+                // Node's exec error is an Error object whose message is
+                // `Command failed: <cmd>\n<stderr>` with stderr untrimmed;
+                // console.error renders it as `Error: <message>` plus a
+                // (non-replicable) stack trace and a props object
                 return Err(format!(
-                    "Command failed: {}\n{}",
+                    "Error: Command failed: {}\n{}",
                     cmd,
-                    String::from_utf8_lossy(&o.stderr).trim_end()
+                    String::from_utf8_lossy(&o.stderr)
                 ));
             }
             Ok(o.stdout)

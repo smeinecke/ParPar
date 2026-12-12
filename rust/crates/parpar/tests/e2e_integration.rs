@@ -756,6 +756,125 @@ fn cli_scan_error_selection_matches_js() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `proc://` input-list execution failures surface as plain Error objects:
+/// console.error renders them `Error: <message>` (the message itself being
+/// `Command failed: <cmd>\n<untrimmed stderr>`) where string errors print
+/// raw. The shell must be spawned as /bin/sh so its own error prefix matches.
+#[test]
+fn cli_proc_list_error_format() {
+    let _ser = CLI_TEST_MUTEX.lock().unwrap();
+    let rust_bin = PathBuf::from(env!("CARGO_BIN_EXE_parpar"));
+    let dir = std::env::temp_dir().join("e2e_proclist");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let out = std::process::Command::new(&rust_bin)
+        .args([
+            "-q", "-O", "-o", "out", "-s", "1K", "-r", "2", "-i",
+            "proc://false",
+        ])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.starts_with("Error: Command failed: false\n"),
+        "expected Error:-prefixed command failure, got: {}",
+        err
+    );
+    assert!(
+        err.contains("parpar --help"),
+        "expected usage hint after error, got: {}",
+        err
+    );
+
+    // a missing command carries the shell's own stderr, prefixed `/bin/sh:`
+    let out = std::process::Command::new(&rust_bin)
+        .args([
+            "-q", "-O", "-o", "out", "-s", "1K", "-r", "2", "-i",
+            "proc://definitely-missing-cmd-xyz",
+        ])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("/bin/sh:"),
+        "expected /bin/sh shell prefix in stderr, got: {}",
+        err
+    );
+
+    // maxBuffer breach reports the RangeError constructor and code
+    let out = std::process::Command::new(&rust_bin)
+        .args([
+            "-q", "-O", "-o", "out", "-s", "1K", "-r", "2", "-i",
+            "proc://yes | head -c 34000000",
+        ])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.starts_with("RangeError [ERR_CHILD_PROCESS_STDIO_MAXBUFFER]: stdout maxBuffer length exceeded"),
+        "expected RangeError-prefixed maxBuffer failure, got: {}",
+        err
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Scan error selection across mixed-cost failures: an open-time failure
+/// (EACCES) costs more than a stat-time failure (ENOENT) but less than a
+/// valid file's full waterfall, so with [valid, eacces, enoent] the EACCES
+/// error completes first and the scan aborts with it before the missing
+/// file's stat error matters.
+#[cfg(unix)]
+#[test]
+fn cli_scan_error_mixed_costs() {
+    let _ser = CLI_TEST_MUTEX.lock().unwrap();
+    let rust_bin = PathBuf::from(env!("CARGO_BIN_EXE_parpar"));
+    let dir = std::env::temp_dir().join("e2e_scanmix");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("in")).unwrap();
+    std::fs::write(dir.join("in/ok.bin"), vec![0x61u8; 100]).unwrap();
+    std::fs::write(dir.join("in/noperm.bin"), vec![0x62u8; 100]).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            dir.join("in/noperm.bin"),
+            std::fs::Permissions::from_mode(0),
+        )
+        .unwrap();
+    }
+
+    let out = std::process::Command::new(&rust_bin)
+        .args([
+            "-q", "-O", "-o", "out", "-s", "1K", "-r", "2",
+            "in/ok.bin", "in/noperm.bin", "m1",
+        ])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("EACCES"),
+        "expected the EACCES open error to win, got: {}",
+        err
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(
+            dir.join("in/noperm.bin"),
+            std::fs::Permissions::from_mode(0o644),
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// libuv's uv_fs_scandir sorts entries with alphasort, so recursive scans
 /// process directory children in byte order regardless of creation order.
 /// This drives both scan ordering and scan error selection.
