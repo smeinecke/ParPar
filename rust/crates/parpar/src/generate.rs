@@ -373,7 +373,7 @@ pub struct GenOpts {
     pub output_base: String,                     // ''
     pub min_slice_size: Option<SpecTerm>,        // null
     pub max_slice_size: Option<SpecTerm>,        // null
-    pub slice_size_multiple: f64,                // 4
+    pub slice_size_multiple: Option<f64>,         // 4; None = JS false (unparseable)
     pub recovery_slices: SpecExpr,               // {slices:0}
     pub min_recovery_slices: Option<SpecExpr>,   // null
     pub max_recovery_slices: Option<SpecExpr>,   // {slices:65536}
@@ -429,7 +429,7 @@ impl Default for GenOpts {
             output_base: String::new(),
             min_slice_size: None,
             max_slice_size: None,
-            slice_size_multiple: 4.0,
+            slice_size_multiple: Some(4.0),
             recovery_slices: vec![SpecTerm {
                 unit: SpecUnit::Count,
                 value: 0.0,
@@ -737,22 +737,35 @@ impl<C: GfCtx> Par2Gen<C> {
                 fmt_num(data_files)
             ));
         }
-        if o.slice_size_multiple % 4.0 != 0.0 || o.slice_size_multiple == 0.0 {
+        // JS: false % 4 is 0 (falsy), but loose false == 0 still errors;
+        // the raw boolean is interpolated into the message
+        let ssm_valid = match o.slice_size_multiple {
+            None => false,
+            Some(v) => v % 4.0 == 0.0 && v != 0.0,
+        };
+        if !ssm_valid {
+            let rendered = match o.slice_size_multiple {
+                None => "false".to_string(),
+                Some(v) => fmt_num(v),
+            };
             return Err(format!(
                 "Slice size multiple ({}) must be a multiple of 4",
-                fmt_num(o.slice_size_multiple)
+                rendered
             ));
         }
+        // unreachable for None (validation above errors first), so the
+        // fallback value never influences results
+        let ssm = o.slice_size_multiple.unwrap_or(0.0);
 
         // ---- complex sliceSize definitions (lines 322-465) ----
         let ss_unit = slice_size_def.unit;
         let mut slice_size =
-            calc_num_input_slices(slice_size_def, files, total_size, o.slice_size_multiple)?;
-        if slice_size >= 0.0 && slice_size % o.slice_size_multiple != 0.0 {
+            calc_num_input_slices(slice_size_def, files, total_size, ssm)?;
+        if slice_size >= 0.0 && slice_size % ssm != 0.0 {
             return Err(format!(
                 "Slice size ({}) is not a multiple of {}",
                 fmt_num(slice_size),
-                fmt_num(o.slice_size_multiple)
+                fmt_num(ssm)
             ));
         }
 
@@ -764,35 +777,35 @@ impl<C: GfCtx> Par2Gen<C> {
 
         if let Some(m) = o.min_slice_size.clone() {
             let same_unit_min = ss_unit == m.unit;
-            min_res = calc_num_input_slices(&m, files, total_size, o.slice_size_multiple)?;
+            min_res = calc_num_input_slices(&m, files, total_size, ssm)?;
             if (slice_size < 0.0) == (min_res <= 0.0) && slice_size.abs() < min_res.abs() {
                 if same_unit_min {
                     return Err("Specified slice size/count is below specified minimum".into());
                 }
                 adj_ssmin = true;
             }
-            if min_res > 0.0 && min_res % o.slice_size_multiple != 0.0 {
+            if min_res > 0.0 && min_res % ssm != 0.0 {
                 return Err(format!(
                     "Specified min slice size ({}) is not a multiple of specified slice size multiple ({})",
                     fmt_num(min_res),
-                    fmt_num(o.slice_size_multiple)
+                    fmt_num(ssm)
                 ));
             }
         }
         if let Some(m) = o.max_slice_size.clone() {
             let same_unit_max = ss_unit == m.unit;
-            max_res = calc_num_input_slices(&m, files, total_size, o.slice_size_multiple)?;
+            max_res = calc_num_input_slices(&m, files, total_size, ssm)?;
             if (slice_size < 0.0) == (max_res <= 0.0) && slice_size.abs() > max_res.abs() {
                 if same_unit_max {
                     return Err("Specified slice size/count is above specified maximum".into());
                 }
                 adj_ssmax = true;
             }
-            if max_res > 0.0 && max_res % o.slice_size_multiple != 0.0 {
+            if max_res > 0.0 && max_res % ssm != 0.0 {
                 return Err(format!(
                     "Specified max slice size ({}) is not a multiple of specified slice size multiple ({})",
                     fmt_num(max_res),
-                    fmt_num(o.slice_size_multiple)
+                    fmt_num(ssm)
                 ));
             }
         }
@@ -836,7 +849,7 @@ impl<C: GfCtx> Par2Gen<C> {
                 return Err("Cannot have any input slices when there is no input data".into());
             }
 
-            let bounds = calc_slice_size_for_files(-slice_size, files, o.slice_size_multiple);
+            let bounds = calc_slice_size_for_files(-slice_size, files, ssm);
             let lbound_slices = calc_num_slices_for_files(files, bounds.0);
             let ubound_slices = calc_num_slices_for_files(files, bounds.1);
             if lbound_slices == -slice_size {
@@ -881,7 +894,7 @@ impl<C: GfCtx> Par2Gen<C> {
             // min/max *sizes* ignored here; min/max *counts* auto-scale
             let mut num_slices = calc_num_slices_for_files(files, slice_size);
             if min_res <= 0.0 && num_slices < -min_res {
-                let bounds = calc_slice_size_for_files(-min_res, files, o.slice_size_multiple);
+                let bounds = calc_slice_size_for_files(-min_res, files, ssm);
                 let lbound_slices = calc_num_slices_for_files(files, bounds.0);
                 if lbound_slices >= -min_res {
                     o.slice_size = bounds.0;
@@ -892,7 +905,7 @@ impl<C: GfCtx> Par2Gen<C> {
                 }
             }
             if max_res <= 0.0 && num_slices > -max_res {
-                let bounds = calc_slice_size_for_files(-max_res, files, o.slice_size_multiple);
+                let bounds = calc_slice_size_for_files(-max_res, files, ssm);
                 let ubound_slices = calc_num_slices_for_files(files, bounds.1);
                 if ubound_slices <= -max_res {
                     o.slice_size = bounds.1;
@@ -914,7 +927,7 @@ impl<C: GfCtx> Par2Gen<C> {
         let mut input_slices = calc_num_slices_for_files(files, o.slice_size);
         if min_res > 0.0 && min_res < o.slice_size {
             // shrink the slice size whilst retaining the slice count
-            let bounds = calc_slice_size_for_files(input_slices, files, o.slice_size_multiple);
+            let bounds = calc_slice_size_for_files(input_slices, files, ssm);
             let lbound_slices = calc_num_slices_for_files(files, bounds.0);
             let ubound_slices = calc_num_slices_for_files(files, bounds.1);
             if lbound_slices == input_slices {
@@ -2254,8 +2267,9 @@ impl GenOpts {
         o.output_base = ppo.output_base.clone();
         o.min_slice_size = min_slice_size.clone();
         o.max_slice_size = max_slice_size.clone();
-        // JS `false` (unparseable) coerces to 0 in arithmetic
-        o.slice_size_multiple = ppo.slice_size_multiple.unwrap_or(0.0);
+        // None is the faithful form of JS false (unparseable);
+        // it always errors at validation before reaching arithmetic
+        o.slice_size_multiple = ppo.slice_size_multiple;
         if let Some(e) = recovery_slices {
             o.recovery_slices = e.clone();
         }

@@ -224,7 +224,7 @@ fn opts_from_json(v: &Value) -> GenOpts {
         o.cpu_min_chunk_size = x;
     }
     if let Some(x) = g("sliceSizeMultiple").as_f64() {
-        o.slice_size_multiple = x;
+        o.slice_size_multiple = Some(x);
     }
     if let Some(s) = g("outputBase").as_str() {
         o.output_base = s.to_string();

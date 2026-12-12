@@ -572,6 +572,55 @@ fn cli_error_precedence_pairs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// In JS, an unparseable --slice-size-multiple becomes the boolean false
+/// (parseSize failure), and the validation error interpolates that raw
+/// value: `Slice size multiple (false) must be a multiple of 4`. Rust must
+/// preserve the false/0 distinction instead of collapsing both to 0.
+#[test]
+fn cli_slice_size_multiple_error_renders_false() {
+    let _ser = CLI_TEST_MUTEX.lock().unwrap();
+    let rust_bin = PathBuf::from(env!("CARGO_BIN_EXE_parpar"));
+    let dir = std::env::temp_dir().join("e2e_ssmmsg");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("in")).unwrap();
+    std::fs::write(dir.join("in/a.bin"), vec![0x61u8; 100]).unwrap();
+
+    for (val, expect) in [
+        ("zzbad", "Slice size multiple (false) must be a multiple of 4"),
+        ("1.5x", "Slice size multiple (false) must be a multiple of 4"),
+        ("0", "Slice size multiple (0) must be a multiple of 4"),
+        ("5", "Slice size multiple (5) must be a multiple of 4"),
+    ] {
+        let out = std::process::Command::new(&rust_bin)
+            .args([
+                "-q",
+                "-O",
+                "-o",
+                "out",
+                "-s",
+                "1K",
+                "-r",
+                "2",
+                "in/",
+                "--slice-size-multiple",
+                val,
+            ])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "ssm={}: rc", val);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains(expect),
+            "ssm={}: expected '{}' in stderr, got: {}",
+            val,
+            expect,
+            err
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// JS validates hash/md5 method names at CLI startup (bin/parpar.js
 /// lines 441-446), before input lists load or files are scanned. When both
 /// the method and the inputs are invalid, the method error must win.
