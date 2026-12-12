@@ -12,7 +12,7 @@ use parpar_ffi::FfiBackend;
 
 fn flatten(
     plats: &[parpar_backend::OclPlatform],
-) -> Vec<(String, i32, bool, String, u64, u32, u32, u32)> {
+) -> Vec<(String, i32, bool, String, u64, u64, u64, Option<u64>, u32, u32, u32)> {
     plats
         .iter()
         .flat_map(|p| {
@@ -23,6 +23,12 @@ fn flatten(
                     d.supported,
                     d.device_type.clone(),
                     d.memory_global,
+                    // regression coverage for the cache/local memory constants:
+                    // 0x101D is CACHELINE size, CACHE_SIZE is 0x101E, and
+                    // CL_GLOBAL is 2 not 1
+                    d.cache_global,
+                    d.memory_constant,
+                    d.memory_local,
                     d.workgroup_limit,
                     d.workgroup_multiple,
                     d.compute_units,

@@ -614,7 +614,13 @@ pub fn enumerate() -> Vec<OclPlatform> {
                 memory_constant: unsafe {
                     dev_info_scalar(dev.0, CL_DEVICE_MAX_CONSTANT_BUFFER_SIZE)
                 },
-                memory_local: if local_is_global { None } else { Some(local) },
+                // C++ emits memory_local when the type is not CL_GLOBAL or
+                // the sizes differ (`!localMemoryIsGlobal || memory != localMemory`)
+                memory_local: if !local_is_global || global != local {
+                    Some(local)
+                } else {
+                    None
+                },
                 memory_max_alloc: unsafe { dev_info_scalar(dev.0, CL_DEVICE_MAX_MEM_ALLOC_SIZE) },
                 workgroup_limit: unsafe {
                     dev_info_scalar::<usize>(dev.0, CL_DEVICE_MAX_WORK_GROUP_SIZE)
