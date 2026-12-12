@@ -22,8 +22,23 @@ const HELP_FULL: &str = include_str!("../../../../help-full.txt");
 /// JS `console.error` writes the message + '\n' to stderr.
 fn stderr_line(s: &str) {
     let mut e = std::io::stderr().lock();
-    let _ = e.write_all(s.as_bytes());
-    let _ = e.write_all(b"\n");
+    parpar::present::note_write_failure(
+        e.write_all(s.as_bytes()).and_then(|_| e.write_all(b"\n")),
+    );
+}
+
+/// Process exit funnel for success paths. If any stdout/stderr write
+/// failed (EPIPE from a closed pipe reader), Node surfaces an uncaught
+/// `Error: write EPIPE` that always exits 1; the exact crash timing - and
+/// hence how much generation completes upstream - is inherently racy. Rust
+/// completes the work deterministically, then adopts Node's invariant exit
+/// code and the error's message body.
+fn exit_out(code: i32) -> ! {
+    if code == 0 && parpar::present::output_write_failed() {
+        stderr_line("Error: write EPIPE");
+        std::process::exit(1);
+    }
+    std::process::exit(code);
 }
 
 /// cliFormat: `code` styling only when stderr is a TTY.
@@ -137,27 +152,24 @@ fn main() {
             let ver = args::PARPAR_VERSION;
             let replaced = help_text.replacen("ParPar", &format!("ParPar v{}", ver), 1);
             stderr_line(&replaced);
-            std::process::exit(0);
+            exit_out(0);
         }
         Some(EarlyExit::Version) => {
             let json = cfg.argv.get("json").map(|v| v.truthy()).unwrap_or(false);
             if json {
-                println!(
-                    "{}",
-                    json_pretty(serde_json::json!({
-                        "type": "client_info",
-                        "version": args::PARPAR_VERSION,
-                        "creator": args::creator_string(),
-                    }))
-                );
+                parpar::present::stdout_line(&json_pretty(serde_json::json!({
+                    "type": "client_info",
+                    "version": args::PARPAR_VERSION,
+                    "creator": args::creator_string(),
+                })));
             } else {
                 stderr_line(args::PARPAR_VERSION);
             }
-            std::process::exit(0);
+            exit_out(0);
         }
         Some(EarlyExit::OpenclList(filter)) => {
             let json = cfg.argv.get("json").map(|v| v.truthy()).unwrap_or(false);
-            std::process::exit(opencl_list(filter, json));
+            exit_out(opencl_list(filter, json));
         }
         None => {}
     }
@@ -165,6 +177,7 @@ fn main() {
     if let Err(e) = run(cfg) {
         cli_error(&e);
     }
+    exit_out(0);
 }
 
 fn run(mut cfg: args::CliConfig) -> std::result::Result<(), String> {
@@ -248,7 +261,7 @@ fn run(mut cfg: args::CliConfig) -> std::result::Result<(), String> {
     }
 
     if std::env::var_os("PARPAR_DUMP_ARGS").is_some() {
-        println!("{}", dump::dump_json(&cfg));
+        parpar::present::stdout_line(&dump::dump_json(&cfg));
         return Ok(());
     }
 
@@ -640,13 +653,10 @@ fn opencl_list(filter: &str, json: bool) -> i32 {
                 })
             })
             .collect();
-        println!(
-            "{}",
-            json_pretty(serde_json::json!({
-                "type": "opencl_list",
-                "platforms": plats,
-            }))
-        );
+        parpar::present::stdout_line(&json_pretty(serde_json::json!({
+            "type": "opencl_list",
+            "platforms": plats,
+        })));
         return 0;
     }
     if platforms.is_empty() {

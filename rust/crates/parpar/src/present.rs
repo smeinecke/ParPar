@@ -18,6 +18,30 @@ pub fn jnum(n: f64) -> serde_json::Value {
     }
 }
 
+/// Set when any write to stdout/stderr fails (EPIPE from a closed pipe).
+/// Node surfaces this as an uncaught `Error: write EPIPE` which always
+/// terminates the process with exit code 1 - but only after the async
+/// stream error reaches the event loop, so output-file completion upstream
+/// is timing-dependent. Rust completes generation deterministically and
+/// reports the failure at exit, matching Node's invariant exit code.
+static OUTPUT_WRITE_FAILED: AtomicBool = AtomicBool::new(false);
+
+pub fn output_write_failed() -> bool {
+    OUTPUT_WRITE_FAILED.load(Ordering::Relaxed)
+}
+
+pub fn note_write_failure<T>(r: std::io::Result<T>) {
+    if r.is_err() {
+        OUTPUT_WRITE_FAILED.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Write one line to stdout; unlike `println!` this never panics on EPIPE.
+pub fn stdout_line(s: &str) {
+    let mut h = std::io::stdout().lock();
+    note_write_failure(h.write_all(s.as_bytes()).and_then(|_| h.write_all(b"\n")));
+}
+
 /// `print_json` - `{type, ...obj}` pretty printed to stdout.
 pub fn print_json(t: &str, obj: serde_json::Map<String, serde_json::Value>) {
     let mut o = serde_json::Map::new();
@@ -25,10 +49,7 @@ pub fn print_json(t: &str, obj: serde_json::Map<String, serde_json::Value>) {
     for (k, v) in obj {
         o.insert(k, v);
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::Value::Object(o)).unwrap()
-    );
+    stdout_line(&serde_json::to_string_pretty(&serde_json::Value::Object(o)).unwrap());
 }
 
 /// `cliFormat(code, msg)` - ANSI only when stderr is a TTY.
@@ -82,7 +103,7 @@ pub fn js_num(n: f64) -> String {
 }
 
 fn stderr_write(s: &str) {
-    let _ = std::io::stderr().lock().write_all(s.as_bytes());
+    note_write_failure(std::io::stderr().lock().write_all(s.as_bytes()));
 }
 
 /// The `processing_info` text block printed before generation starts.
@@ -505,11 +526,9 @@ pub fn write_progress(
     };
     if sink == "stdout" {
         let mut h = std::io::stdout().lock();
-        let _ = h.write_all(line.as_bytes());
-        let _ = h.flush();
+        note_write_failure(h.write_all(line.as_bytes()).and_then(|_| h.flush()));
         return;
     }
     let mut h = std::io::stderr().lock();
-    let _ = h.write_all(line.as_bytes());
-    let _ = h.flush();
+    note_write_failure(h.write_all(line.as_bytes()).and_then(|_| h.flush()));
 }

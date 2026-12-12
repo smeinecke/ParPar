@@ -621,6 +621,90 @@ fn cli_slice_size_multiple_error_renders_false() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// When stdout is a pipe whose reader closes early, Node surfaces an
+/// uncaught `Error: write EPIPE` and exits 1; whether generation completes
+/// upstream is timing-dependent (observed: complete files on fast runs,
+/// empty files on others). Rust must not panic - it completes generation
+/// deterministically, writes valid output, prints the error body and exits
+/// with Node's invariant code 1.
+#[cfg(unix)]
+#[test]
+fn cli_stdout_epipe_completes_generation() {
+    use std::os::unix::io::FromRawFd;
+    let _ser = CLI_TEST_MUTEX.lock().unwrap();
+    let rust_bin = PathBuf::from(env!("CARGO_BIN_EXE_parpar"));
+    let dir = std::env::temp_dir().join("e2e_epipe");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("in")).unwrap();
+    std::fs::write(dir.join("in/a.bin"), vec![0x61u8; 4000]).unwrap();
+
+    // reference output with stdout intact
+    let ok = std::process::Command::new(&rust_bin)
+        .args(["--json", "-q", "-O", "-o", "out", "-s", "1K", "-r", "4", "in/"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(ok.status.code(), Some(0));
+    let mut reference: Vec<(String, Vec<u8>)> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| {
+            let n = e.as_ref().ok()?.file_name().to_str()?.to_string();
+            if n.ends_with(".par2") {
+                Some((n, std::fs::read(e.as_ref().ok()?.path()).unwrap()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    reference.sort();
+    assert!(!reference.is_empty());
+    for f in std::fs::read_dir(&dir).unwrap() {
+        let n = f.unwrap().file_name();
+        if n.to_str().unwrap().ends_with(".par2") {
+            let _ = std::fs::remove_file(dir.join(&n));
+        }
+    }
+
+    // stdout piped with the read end closed before the child writes
+    let mut fds = [0i32; 2];
+    unsafe { libc::pipe(fds.as_mut_ptr()) };
+    let w = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+    unsafe { libc::close(fds[0]) };
+    let out = std::process::Command::new(&rust_bin)
+        .args(["--json", "-q", "-O", "-o", "out", "-s", "1K", "-r", "4", "in/"])
+        .current_dir(&dir)
+        .stdout(w)
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "EPIPE exit code must be 1, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut got: Vec<(String, Vec<u8>)> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| {
+            let n = e.as_ref().ok()?.file_name().to_str()?.to_string();
+            if n.ends_with(".par2") {
+                Some((n, std::fs::read(e.as_ref().ok()?.path()).unwrap()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    got.sort();
+    assert_eq!(got, reference, "generation output must be complete and valid");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("Error: write EPIPE"),
+        "expected EPIPE report, got: {}",
+        err
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// JS validates hash/md5 method names at CLI startup (bin/parpar.js
 /// lines 441-446), before input lists load or files are scanned. When both
 /// the method and the inputs are invalid, the method error must win.
