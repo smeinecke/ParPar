@@ -875,6 +875,42 @@ fn cli_scan_error_mixed_costs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Directories release their scan buffer right after readdir - the child
+/// scan proceeds in the background without occupying the parent's pool
+/// slot. This makes top-level scanning advance faster past directory
+/// inputs than leaf-file inputs, which decides scan-error selection: with
+/// [dir, valid, valid, valid, missing1, missing2] the first missing file
+/// errors before the second even starts, so the scan aborts with the
+/// FIRST error rather than the usual n=2 last-error rule.
+#[test]
+fn cli_scan_dir_releases_slot_early() {
+    let _ser = CLI_TEST_MUTEX.lock().unwrap();
+    let rust_bin = PathBuf::from(env!("CARGO_BIN_EXE_parpar"));
+    let dir = std::env::temp_dir().join("e2e_scandirslot");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("in/sub")).unwrap();
+    std::fs::write(dir.join("in/child.bin"), vec![0x63u8; 64]).unwrap();
+    std::fs::write(dir.join("in/sub/deep.bin"), vec![0x64u8; 64]).unwrap();
+    std::fs::write(dir.join("ok.bin"), vec![0x61u8; 100]).unwrap();
+
+    let out = std::process::Command::new(&rust_bin)
+        .args([
+            "-q", "-O", "-o", "out", "-s", "1K", "-r", "2",
+            "in", "ok.bin", "ok.bin", "ok.bin", "missing-aa", "missing-mm",
+        ])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("missing-aa"),
+        "expected the first error (missing-aa) after early dir release, got: {}",
+        err
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// libuv's uv_fs_scandir sorts entries with alphasort, so recursive scans
 /// process directory children in byte order regardless of creation order.
 /// This drives both scan ordering and scan error selection.

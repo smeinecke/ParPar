@@ -119,20 +119,28 @@ pub fn file_info(
 /// select the error JS would report.
 ///
 /// JS error selection is an emergent artifact of the async scanner, but
-/// empirically stable. Each scan level runs at most two waterfalls in
-/// flight; `cbNextFile(procErr)` fires synchronously at file start, so the
-/// series aborts with the then-current error the first time a file starts
-/// after any error has completed. Error identity therefore depends on
-/// completion ORDER, not input order: one-step stat failures complete
-/// before multi-step open/read failures and directory subtrees. If no
-/// abort happens (few items, or errors completing only at the end), the
-/// last-completing error wins.
+/// empirically stable. The scanner is `async.eachSeries` throttled only by
+/// a two-buffer pool: a file starts as soon as a buffer frees, and
+/// `cbNextFile(procErr)` at file start aborts the series with the error
+/// most recently completed at that point. Two timelines matter
+/// separately:
 ///
-/// This is modeled deterministically: per-item costs (stat error 1,
-/// open/read error 2, valid file 3, directory subtree 100+children),
-/// completion events ordered by (time, position), two slots in flight.
-/// Reproduces every observed upstream outcome; exotic corners (read errors
-/// interleaved with deep recursion) remain approximations.
+/// - slot occupancy: how long an item holds its buffer. Leaf files hold
+///   it for their whole waterfall (stat/open/read/md5/close), but a
+///   directory releases it right after readdir - the recursive child scan
+///   proceeds in the background without occupying the parent's slot.
+/// - error visibility: when an error becomes the current procErr. Leaf
+///   errors are visible the moment their waterfall completes (which also
+///   frees the slot); a directory's recursive error surfaces only when
+///   the child scan fully completes, long after the slot was released.
+///
+/// If no file ever starts after an error completes, the scan finishes
+/// normally and the last-completing error wins.
+///
+/// Costs are waterfall-step counts (stat error 1, open/read error 2,
+/// empty file 1, valid file 5, directory slot 2). Reproduces every
+/// observed upstream outcome; the recursive-error timing itself stays an
+/// approximation (100 + child count).
 fn scan_level(
     files: &[String],
     recurse: Recurse,
@@ -140,84 +148,105 @@ fn scan_level(
     progress: &Option<Arc<AtomicUsize>>,
     results: &mut Vec<FileInfo>,
 ) -> Result<(), String> {
-    // per-entry cost and error outcome - valid files cost 3 (multi-step
-    // waterfall), errors carry their failure step's cost
-    let mut items: Vec<(u32, Option<String>)> = Vec::new();
+    // per-item: (slot cost, error visibility time, error text)
+    let mut items: Vec<(u32, Option<u32>, Option<String>)> = Vec::new();
     for file in files {
         let fs_path = std::path::PathBuf::from(file);
         match scan_one(&fs_path, file, recurse, skip_symlinks) {
             Ok(ScanResult::File(info)) => {
+                // empty files short-wire right after stat; non-empty ones
+                // run the full open/read/md5/close waterfall
+                let cost = if info.size == 0 { 1 } else { 5 };
                 results.push(info);
                 if let Some(p) = progress {
                     p.fetch_add(1, Ordering::Relaxed);
                 }
-                items.push((3, None));
+                items.push((cost, None, None));
             }
             Ok(ScanResult::Children(kids)) => {
                 let names: Vec<String> = kids.iter().map(|(_, n, _)| n.clone()).collect();
                 let depth = kids.first().map(|(_, _, r)| *r).unwrap_or(recurse);
                 match scan_level(&names, depth, skip_symlinks, progress, results) {
-                    // directory scans complete after leaf files: the readdir
-                    // plus every child's own waterfall
-                    Ok(()) => items.push((4 + 2 * names.len() as u32, None)),
-                    Err(e) => items.push((100 + names.len() as u32, Some(e))),
+                    Ok(()) => items.push((2, None, None)),
+                    // the slot frees after readdir; the recursive error
+                    // surfaces only when the child scan fully completes
+                    Err(e) => items.push((2, Some(100 + names.len() as u32), Some(e))),
                 }
             }
-            Ok(ScanResult::Skip) => items.push((1, None)),
-            Err((cost, e)) => items.push((cost, Some(e))),
+            Ok(ScanResult::Skip) => items.push((1, None, None)),
+            Err((cost, e)) => items.push((cost, Some(cost), Some(e))),
         }
     }
-    if items.iter().all(|(_, e)| e.is_none()) {
+    if items.iter().all(|(_, _, e)| e.is_none()) {
         return Ok(());
     }
-    // windowed completion simulation: two waterfalls in flight, files
-    // start in input order as slots free. Completions are event-simulated
-    // in (time, input position) order since cheap stat errors can overtake
-    // slower work started earlier. Each completion frees a slot that
-    // starts the next pending file; if any error completed before that
-    // point the series aborts with the most recent one.
-    let n = items.len();
-    // pending completions: (time, position)
-    let mut pending: Vec<(u32, usize)> = vec![(items[0].0, 0)];
-    if n > 1 {
-        pending.push((items[1].0, 1));
+    // event simulation over the two-buffer pool. Two file slots start at
+    // t0; every slot-free starts the next pending file at that instant.
+    // Error visibility and slot-freeing coincide for leaf errors (the
+    // completion handler sets procErr and then returns the buffer), so
+    // error events at the same timestamp process first.
+    #[derive(Clone, Copy, PartialEq, PartialOrd)]
+    enum Ev {
+        Error = 0,
+        SlotFree = 1,
     }
-    let mut next_start = 2usize;
-    let mut current_err: Option<&String> = None;
-    let mut winner: Option<&String> = None;
-    let mut completion_order: Vec<usize> = Vec::new();
+    let n = items.len();
+    // start times: file 0/1 at 0; file i starts when the i-1th slot frees
+    let mut pending: Vec<(u32, Ev, usize)> = Vec::new();
+    for i in 0..2.min(n) {
+        let st = 0u32;
+        pending.push((st + items[i].0, Ev::SlotFree, i));
+        if let (Some(et), Some(_)) = (items[i].1, &items[i].2) {
+            pending.push((st + et, Ev::Error, i));
+        }
+    }
+    // index of next file to start: files 0,1 already started when present
+    let mut to_start = if n >= 2 { 2 } else { n };
+    let mut winner: Option<String> = None;
+    let mut current_err: Option<String> = None;
+    let mut err_order: Vec<usize> = Vec::new();
     while !pending.is_empty() {
-        // pop earliest completion, ties broken by input position
+        // pop earliest by (time, pos, kind): simultaneous completions
+        // process in input order, and within one file's completion the
+        // error lands before the buffer release starts the next file
         let (idx, _) = pending
             .iter()
             .enumerate()
-            .min_by_key(|(_, (t, p))| (*t, *p))
+            .min_by_key(|(_, (t, k, p))| (*t, *p, *k as u8))
             .unwrap();
-        let (t, pos) = pending.remove(idx);
-        completion_order.push(pos);
-        if let Some(e) = &items[pos].1 {
-            current_err = Some(e);
-        }
-        if next_start < n {
-            let st = next_start;
-            next_start += 1;
-            pending.push((t + items[st].0, st));
-            if current_err.is_some() {
-                winner = current_err;
-                break;
+        let (t, kind, pos) = pending.remove(idx);
+        match kind {
+            Ev::Error => {
+                current_err = items[pos].2.clone();
+                err_order.push(pos);
+            }
+            Ev::SlotFree => {
+                if to_start < n {
+                    let st = to_start;
+                    to_start += 1;
+                    pending.push((t + items[st].0, Ev::SlotFree, st));
+                    if let (Some(et), Some(_)) = (items[st].1, &items[st].2) {
+                        pending.push((t + et, Ev::Error, st));
+                    }
+                    if let Some(e) = &current_err {
+                        winner = Some(e.clone());
+                        break;
+                    }
+                }
             }
         }
     }
     if let Some(e) = winner {
-        return Err(e.clone());
+        return Err(e);
     }
     // no abort: the last-completing error in event order wins
-    for &pos in &completion_order {
-        if let Some(e) = &items[pos].1 {
-            current_err = Some(e);
-        }
+    if let Some(&pos) = err_order.last() {
+        return Err(items[pos].2.clone().expect("errors exist"));
     }
-    Err(current_err.expect("errors exist").clone())
+    Err(items
+        .iter()
+        .find_map(|(_, _, e)| e.clone())
+        .expect("errors exist"))
 }
 
 enum ScanResult {
