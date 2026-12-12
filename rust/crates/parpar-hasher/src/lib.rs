@@ -308,7 +308,9 @@ impl InputCore {
     }
 
     fn reset_block(&mut self) {
-        if self.tmp_len >= MD5_BLOCKSIZE {
+        if self.file_external {
+            self.tmp_len = 0;
+        } else if self.tmp_len >= MD5_BLOCKSIZE {
             // push one block through the file hash
             self.md5
                 .update_block(&self.tmp[..MD5_BLOCKSIZE], &self.tmp[..MD5_BLOCKSIZE]);
@@ -640,6 +642,44 @@ mod tests {
             ctx.update(&data);
             let want = ctx.finish();
             assert_eq!(got, want, "slice_size={slice} len={len}");
+        }
+    }
+
+    #[test]
+    fn ext_lane_records_match_standard_for_unaligned_slices() {
+        for &(slice, len) in &[(100u64, 703usize), (148, 1024), (200, 1000)] {
+            let data: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            let nrec = (len as u64).div_ceil(slice) as usize;
+            let mut standard =
+                NativeHasherInput::new(slice, vec![0u8; nrec * 20].into_boxed_slice());
+            let mut ext =
+                NativeHasherInput::new_ext(slice, vec![0u8; nrec * 20].into_boxed_slice(), false);
+            let mut off = 0usize;
+            for feed in [7usize, 64, 1, 33, 128, 5, 4096, 19, 777] {
+                let end = (off + feed).min(len);
+                if end > off {
+                    standard.update(&data[off..end]).unwrap();
+                    ext.update(&data[off..end]).unwrap();
+                    off = end;
+                }
+            }
+            if off < len {
+                standard.update(&data[off..]).unwrap();
+                ext.update(&data[off..]).unwrap();
+            }
+            let mut ctx = crate::md5::Md5Ctx::new();
+            ctx.update(&data);
+            ext.set_file_md5(&ctx.finish());
+            let mut md5_standard = [0u8; 16];
+            let mut md5_ext = [0u8; 16];
+            let rec_standard = standard.end(&mut md5_standard).unwrap();
+            let rec_ext = ext.end(&mut md5_ext).unwrap();
+            assert_eq!(md5_standard, md5_ext, "slice_size={slice}");
+            assert_eq!(
+                rec_standard.as_ref(),
+                rec_ext.as_ref(),
+                "slice_size={slice}"
+            );
         }
     }
 
