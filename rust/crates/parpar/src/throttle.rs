@@ -159,24 +159,32 @@ impl ThrottleQueue {
             // JS: debt always 0 -> always admitted
             return (false, ReadDone);
         }
+        if st.cancelled {
+            return (true, ReadDone);
+        }
+        st.next_id += 1;
+        let id = st.next_id;
+        st.queue.push_back(id);
         loop {
             let current_debt = self.adjust_debt(&mut st, (max_amount, time_window));
-            if current_debt < max_amount as f64 && st.queue.is_empty() && !st.cancelled {
-                // up cost + let through
-                st.debt += cost as i64;
-                return (false, ReadDone);
-            }
             if st.cancelled {
                 return (true, ReadDone);
+            }
+            let Some(pos) = st.queue.iter().position(|&i| i == id) else {
+                return (false, ReadDone);
+            };
+            if pos == 0 && current_debt < max_amount as f64 {
+                // up cost + let through
+                st.queue.pop_front();
+                st.debt += cost as i64;
+                self.cv.notify_all();
+                return (false, ReadDone);
             }
             // queued - wait for the debt window (JS timer)
             let wait_ms = ((current_debt - max_amount as f64 + 1.0) * time_window as f64
                 / max_amount as f64)
                 .ceil()
                 .max(0.0);
-            st.next_id += 1;
-            let id = st.next_id;
-            st.queue.push_back(id);
             st = if wait_ms > 0.0 {
                 self.cv
                     .wait_timeout(st, Duration::from_millis(wait_ms as u64 + 1))
@@ -185,19 +193,6 @@ impl ThrottleQueue {
             } else {
                 self.cv.wait(st).unwrap()
             };
-            // timed-out entries run (JS _timeout always runs queue head)
-            if let Some(pos) = st.queue.iter().position(|&i| i == id) {
-                st.queue.remove(pos);
-                if st.cancelled {
-                    return (true, ReadDone);
-                }
-                st.debt += cost as i64;
-                return (false, ReadDone);
-            }
-            // removed by _finish
-            if st.cancelled {
-                return (true, ReadDone);
-            }
         }
     }
 
@@ -232,5 +227,47 @@ impl ThrottleQueue {
         st.debt_time = None;
         st.flush_seq += 1;
         self.cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn rate_waiters_respect_configured_limit() {
+        let q = Arc::new(ThrottleQueue::rate(1.0, 100.0));
+        q.pass(1.0);
+        let workers = 6;
+        let barrier = Arc::new(Barrier::new(workers + 1));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            let q = q.clone();
+            let barrier = barrier.clone();
+            let entered = entered.clone();
+            let completed = completed.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                entered.fetch_add(1, Ordering::SeqCst);
+                let (cancelled, _) = q.pass(1.0);
+                if !cancelled {
+                    completed.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+        }
+        barrier.wait();
+        while entered.load(Ordering::SeqCst) < workers {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(completed.load(Ordering::SeqCst) < workers);
+        q.cancel();
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }
