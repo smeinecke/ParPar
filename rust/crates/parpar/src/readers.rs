@@ -3,8 +3,8 @@
 //!
 //! The JS modules are callback-based over libuv I/O. The Rust pipeline is
 //! synchronous, so `cb_chunk`/`cb` are plain callbacks. `concurrency` in
-//! FileChunkReader controls read overlap while delivery preserves per-file
-//! slice enumeration order and buffer-pool semantics.
+//! FileChunkReader controls read overlap while delivery follows read
+//! completion order, as it does in the JS read callbacks.
 //! FileSeqReader keeps the shortest-hash-queue file preference and
 //! `requireChunk` read sizing.
 
@@ -151,7 +151,6 @@ fn chunk_file_slices(file: &FileInfo, slice_size: u64, chunk_offset: u64) -> u64
 
 #[derive(Clone, Copy)]
 struct ChunkWork {
-    seq: usize,
     fidx: usize,
     pos: u64,
     slice: u64,
@@ -169,7 +168,6 @@ struct ChunkIssuer<'a> {
     file_idx: usize,
     slice_num: u64,
     slices_left: u64,
-    next_seq: usize,
 }
 
 impl<'a> ChunkIssuer<'a> {
@@ -182,7 +180,6 @@ impl<'a> ChunkIssuer<'a> {
             file_idx: 0,
             slice_num: 0,
             slices_left: 0,
-            next_seq: 0,
         }
     }
 
@@ -206,13 +203,11 @@ impl<'a> ChunkIssuer<'a> {
             // read is an I/O truncation/error rather than valid input data.
             let len = self.chunk_size.min(file.size - pos);
             let item = ChunkWork {
-                seq: self.next_seq,
                 fidx: self.file_idx,
                 pos,
                 slice,
                 len,
             };
-            self.next_seq += 1;
             self.slice_num += 1;
             self.slices_left -= 1;
             if self.slices_left == 0 {
@@ -291,10 +286,10 @@ struct ChunkDone {
 /// slice_num)` per chunk. Files iterated in order; zero-size / offset-past
 /// -size files skipped. Reads `chunkSize` at `sliceNum*sliceSize +
 /// chunkOffset`; the final slice may be short.
-/// Reads the `chunk_offset`-aligned `chunk_size` strip of every slice in
-/// file order. `concurrency` read workers (JS `chunkReadThreads`) pull
-/// work items and hand pooled buffers to the callback in-order; the
-/// callback owns each buffer and returns it to `pool` via the SliceBuf
+/// Reads the `chunk_offset`-aligned `chunk_size` strip of every slice.
+/// Work is issued in file order, while `concurrency` read workers (JS
+/// `chunkReadThreads`) deliver completions to the callback as reads finish.
+/// The callback owns each buffer and returns it to `pool` via the SliceBuf
 /// reclaim hook - zero copy like the JS `bufPool.put` binding.
 #[allow(clippy::too_many_arguments)]
 pub fn file_chunk_reader(
@@ -406,32 +401,31 @@ pub fn file_chunk_reader(
             });
         }
         drop(tx);
-        // deliver in issue order; out-of-order arrivals park in the map
-        let mut pend: std::collections::BTreeMap<usize, ChunkDone> =
-            std::collections::BTreeMap::new();
-        let mut want = 0usize;
+        // JS invokes cbChunk from each read completion callback, so
+        // chunks are processed in completion order rather than slice order.
+        // That ordering is load-bearing: with backend backpressure the pool
+        // can be filled by completed later chunks while the worker holding
+        // the earliest outstanding slice is still waiting for a buffer.
+        // Parking those later chunks for strict ordering prevents their
+        // storage from being recycled and deadlocks the reader.
         let mut read_err: Option<String> = None;
         for done in rx {
-            pend.insert(done.item.seq, done);
-            while let Some(done) = pend.remove(&want) {
-                match done.result {
-                    Ok((buf, n)) => {
-                        cb_chunk(
-                            &files[done.item.fidx],
-                            done.item.fidx,
-                            buf,
-                            n,
-                            done.item.slice,
-                        );
-                    }
-                    Err(e) => {
-                        // cancelled slots carry an empty error and only skip
-                        if !done.cancelled && read_err.is_none() {
-                            read_err = Some(e);
-                        }
+            match done.result {
+                Ok((buf, n)) => {
+                    cb_chunk(
+                        &files[done.item.fidx],
+                        done.item.fidx,
+                        buf,
+                        n,
+                        done.item.slice,
+                    );
+                }
+                Err(e) => {
+                    // cancelled slots carry an empty error and only skip
+                    if !done.cancelled && read_err.is_none() {
+                        read_err = Some(e);
                     }
                 }
-                want += 1;
             }
         }
         if let Some(e) = read_err {

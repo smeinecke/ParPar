@@ -268,6 +268,100 @@ fn edge_inputs_par2() {
     );
 }
 
+/// Regression: chunked-pass processing must consume read completions in
+/// completion order. Strict slice ordering can deadlock when backend
+/// backpressure holds the pool entries of completed later chunks while the
+/// worker assigned to the earliest outstanding chunk is still waiting for a
+/// free buffer. The exact option shape below hung in roughly a third of
+/// runs before the fix; repeat it because the race was scheduling dependent.
+#[test]
+fn cli_chunked_backpressure_does_not_deadlock() {
+    let rust_bin = PathBuf::from(env!("CARGO_BIN_EXE_parpar"));
+    let dir = std::env::temp_dir().join("e2e_chunk_deadlock");
+    let _ = std::fs::remove_dir_all(&dir);
+    let in_dir = dir.join("in");
+    std::fs::create_dir_all(in_dir.join("sub/deep")).unwrap();
+    for (name, size) in [
+        ("b.bin", 65usize),
+        ("a.bin", 4097),
+        ("sub/a.bin", 40000),
+        ("sub/deep/d.bin", 511),
+        ("sub/c.bin", 4096),
+    ] {
+        std::fs::write(in_dir.join(name), vec![0x5au8; size]).unwrap();
+    }
+    let args: Vec<String> = [
+        "-q",
+        "-O",
+        "-o",
+        "out",
+        "-s",
+        "1024B",
+        "-r",
+        "50%",
+        "-m",
+        "32K",
+        "--min-chunk-size",
+        "64",
+        "--seq-read-size",
+        "512",
+        "--proc-batch-size",
+        "3",
+        "-p",
+        "5",
+        "--slices-first-file",
+        ">20%",
+        "--std-naming",
+        "-f",
+        "basename",
+        "-B",
+        ".",
+        "in/b.bin",
+        "in/a.bin",
+        "in/sub/a.bin",
+        "in/sub/deep/d.bin",
+        "in/sub/c.bin",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+
+    for run in 0..6 {
+        for ent in std::fs::read_dir(&dir).unwrap() {
+            let p = ent.unwrap().path();
+            if p.file_name().unwrap().to_string_lossy().ends_with(".par2") {
+                std::fs::remove_file(p).unwrap();
+            }
+        }
+        let mut child = std::process::Command::new(&rust_bin)
+            .args(&args)
+            .current_dir(&dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break Some(st);
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let Some(status) = status else {
+            panic!("chunked backpressure run {run} deadlocked");
+        };
+        assert!(
+            status.success(),
+            "chunked backpressure run {run} failed: {status}"
+        );
+    }
+}
+
 /// CLI-level error parity vs the JS CLI: identical exit codes and stderr
 /// for missing files, bad specs, unknown flags. Skips without node.
 #[test]
