@@ -658,6 +658,15 @@ fn cli_option_matrix() {
         "-B".into(),
         base.clone(),
     ]);
+    // filepath-base at the filesystem root - the relative-path splitter
+    // must not emit a spurious leading `..` for the empty component set
+    cases.push(vec![
+        "-s4K".into(),
+        "-r3".into(),
+        "-fpath".into(),
+        "-B".into(),
+        "/".into(),
+    ]);
 
     for (i, opts) in cases.iter().enumerate() {
         // fresh output namespace per case

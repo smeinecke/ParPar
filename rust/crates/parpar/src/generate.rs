@@ -2115,6 +2115,18 @@ fn path_resolve(p: &str) -> String {
     path_normalize_posix(&joined)
 }
 
+/// `path.relative` part splitter - splitting the empty string yields
+/// `[""]`, not `[]`, so the root path must special-case to zero parts or
+/// every escape gains a spurious `..`.
+fn split_relative_parts(p: &str) -> Vec<&str> {
+    let t = p.trim_start_matches('/');
+    if t.is_empty() {
+        Vec::new()
+    } else {
+        t.split('/').collect()
+    }
+}
+
 /// `path.relative` (POSIX) - Node's full algorithm on resolved paths.
 fn path_relative(from: &str, to: &str) -> String {
     let from = path_resolve(from);
@@ -2122,8 +2134,8 @@ fn path_relative(from: &str, to: &str) -> String {
     if from == to {
         return String::new();
     }
-    let from_parts: Vec<&str> = from.trim_start_matches('/').split('/').collect();
-    let to_parts: Vec<&str> = to.trim_start_matches('/').split('/').collect();
+    let from_parts = split_relative_parts(&from);
+    let to_parts = split_relative_parts(&to);
     let mut i = 0;
     while i < from_parts.len() && i < to_parts.len() && from_parts[i] == to_parts[i] {
         i += 1;
