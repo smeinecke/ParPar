@@ -168,6 +168,18 @@ fn main() {
 }
 
 fn run(mut cfg: args::CliConfig) -> std::result::Result<(), String> {
+    // hash/md5 method validation ordering: JS validates these at CLI startup
+    // (bin/parpar.js lines 441-446), before input lists are loaded or files
+    // are scanned, so an unknown method is reported even when the inputs
+    // would also fail. The actual setter calls stay in run_generate; only
+    // the fallible lookup is hoisted. (In JS these throws are uncaught and
+    // print crash chrome - Rust keeps its clean error format.)
+    if let Some(h) = &cfg.hash_method {
+        par2::method_num(par2::INHASH_METHODS, h)?;
+    }
+    if let Some(m) = &cfg.md5_method {
+        par2::method_num(par2::OUTHASH_METHODS, m)?;
+    }
     // resolve --input-file/--input-file0 sources (stdin read once, on demand)
     let mut stdin_read = false;
     cfg.resolve_input_files(|| {

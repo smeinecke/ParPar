@@ -487,6 +487,50 @@ fn cli_too_many_recovery_slices_rejected() {
 /// CLI-level error parity vs the JS CLI: identical exit codes and stderr
 /// for missing files, bad specs, unknown flags. Skips without node.
 #[test]
+/// JS validates hash/md5 method names at CLI startup (bin/parpar.js
+/// lines 441-446), before input lists load or files are scanned. When both
+/// the method and the inputs are invalid, the method error must win.
+#[test]
+fn cli_method_validation_precedes_input_scan() {
+    let rust_bin = PathBuf::from(env!("CARGO_BIN_EXE_parpar"));
+    let dir = std::env::temp_dir().join("e2e_methorder");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("in")).unwrap();
+    std::fs::write(dir.join("in/a.bin"), vec![0x61u8; 100]).unwrap();
+
+    for (flag, val) in [("--hash-method", "avx2"), ("--md5-method", "avx512f-cap")]
+ {
+        for inputs in [vec!["in/"], vec!["in"]] {
+            // in/ scans fine, `in` (no slash, no -R) finds nothing - either
+            // way the method error must be reported
+            let mut argv: Vec<String> =
+                ["-q", "-O", "-o", "out", "-s", "1K", "-r", "2"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+            argv.extend(inputs.iter().map(|s| s.to_string()));
+            argv.push(flag.into());
+            argv.push(val.into());
+            let out = std::process::Command::new(&rust_bin)
+                .args(&argv)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("Unknown method"),
+                "method error must precede input errors ({} {} {:?}): {}",
+                flag,
+                val,
+                inputs,
+                err
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn cli_error_parity() {
     if js_cli().is_none() {
         eprintln!("no JS CLI - skipping CLI error parity");
