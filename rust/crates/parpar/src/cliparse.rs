@@ -17,6 +17,9 @@ pub fn parse_size(s: &str) -> Option<f64> {
     if compat::is_digits(s) {
         return Some(compat::js_number(s).floor().max(0.0));
     }
+    if !s.is_ascii() {
+        return None;
+    }
     let up = s.to_uppercase();
     let b = up.as_bytes();
     if b.len() < 2 {
@@ -729,6 +732,7 @@ mod tests {
         assert_eq!(parse_size("K"), None);
         assert_eq!(parse_size("abc"), None);
         assert_eq!(parse_size("-5"), None); // '-' not in [0-9.]
+        assert_eq!(parse_size("1é"), None);
         assert_eq!(parse_size("1E"), Some(1152921504606846976.0));
     }
 
