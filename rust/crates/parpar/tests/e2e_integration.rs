@@ -410,6 +410,45 @@ fn cli_many_volumes_raises_fd_limit_like_node() {
     assert!(volumes > 64, "expected many output volumes, got {volumes}");
 }
 
+/// `-r 65535` must fail: the solver only bounds count+offset at 65535, but
+/// the GF backend itself rejects more than 65534 recovery outputs (C++
+/// GfProc::SetRecoverySlices). The JS CLI dies on an uncaught exception
+/// there; the Rust CLI must at least fail with exit 1 and no output files
+/// rather than silently generating them.
+#[test]
+fn cli_too_many_recovery_slices_rejected() {
+    let rust_bin = PathBuf::from(env!("CARGO_BIN_EXE_parpar"));
+    let dir = std::env::temp_dir().join("e2e_recover_max");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("in")).unwrap();
+    std::fs::write(dir.join("in/a.bin"), vec![0x61u8; 3000]).unwrap();
+
+    let out = std::process::Command::new(&rust_bin)
+        .args([
+            "-q", "-O", "-o", "out", "-s", "1K", "-r", "65535", "in/a.bin",
+        ])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "expected exit 1");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("Too many recovery indicies specified"),
+        "missing backend error: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let par_files = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter(|ent| {
+            ent.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".par2")
+        })
+        .count();
+    assert_eq!(par_files, 0, "no .par2 files may be written on failure");
+}
+
 /// CLI-level error parity vs the JS CLI: identical exit codes and stderr
 /// for missing files, bad specs, unknown flags. Skips without node.
 #[test]

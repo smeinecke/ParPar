@@ -960,6 +960,18 @@ impl GfProc for NativeGfProc {
     }
 
     fn set_recovery_slices(&mut self, exponents: Option<&[u16]>, count: usize) -> Result<()> {
+        // validation order mirrors GfProc::SetRecoverySlices in src/gf.cc
+        if self.shared.closed.load(Ordering::Acquire) {
+            return Err(BackendError::new("Already closed"));
+        }
+        if count > 65534 {
+            return Err(BackendError::new("Too many recovery indicies specified"));
+        }
+        if count < 1 {
+            return Err(BackendError::new(
+                "At least one recovery index must be supplied",
+            ));
+        }
         let mut exps = match exponents {
             Some(e) => e.to_vec(),
             // C++ default: all exponents = 1
@@ -967,6 +979,9 @@ impl GfProc for NativeGfProc {
         };
         if exps.len() != count {
             exps.resize(count, 1);
+        }
+        if exps.iter().any(|&e| e > 65534) {
+            return Err(BackendError::new("Invalid recovery index supplied"));
         }
         self.shared.exponents_set.store(true, Ordering::Release);
         self.shared.outputs_count.store(count, Ordering::Release);
@@ -1206,6 +1221,44 @@ mod tests {
             p.add_input(mk(), 32767, 3).unwrap(),
             AddResult::Accepted
         ));
+    }
+
+    /// set_recovery_slices mirrors the C++ addon validation: more than
+    /// 65534 outputs, zero outputs or an exponent above 65534 are rejected
+    /// before any state mutates. `parpar -r 65535` reaches the first of
+    /// these through the CLI (the solver only bounds count+offset at 65535).
+    #[test]
+    fn recovery_slice_count_validation() {
+        let q: EventQueues = Default::default();
+        let cpu = CpuSpec {
+            method: 0,
+            input_batchsize: 1,
+            input_minbatchsize: 1,
+            chunk_size: 0,
+            slice_offset: 0,
+            slice_size: 0,
+        };
+        let mk = || NativeGfProc::new(0, q.clone(), 64, Some(&cpu), 2).unwrap();
+
+        let mut p = mk();
+        let err = p.set_recovery_slices(None, 65535).unwrap_err();
+        assert_eq!(err.message, "Too many recovery indicies specified");
+        // rejected before mutating: a valid set still succeeds afterwards
+        p.set_recovery_slices(None, 3).unwrap();
+
+        let mut p = mk();
+        let err = p.set_recovery_slices(None, 0).unwrap_err();
+        assert_eq!(err.message, "At least one recovery index must be supplied");
+
+        let mut p = mk();
+        let err = p.set_recovery_slices(Some(&[1, 65535]), 2).unwrap_err();
+        assert_eq!(err.message, "Invalid recovery index supplied");
+
+        // boundaries either side are accepted: count 65534, exponent 65534
+        let mut p = mk();
+        p.set_recovery_slices(None, 65534).unwrap();
+        let mut p = mk();
+        p.set_recovery_slices(Some(&[65534]), 1).unwrap();
     }
 
     /// add_input with a buf.len larger than the slice size must error
