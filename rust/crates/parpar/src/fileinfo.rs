@@ -115,22 +115,24 @@ pub fn file_info(
         .map(|_| results)
 }
 
-/// One scanFiles() recursion level: process entries in order, then apply
-/// the error-selection rule for this level. Child scan errors propagate as
-/// the directory entry's own error, exactly like `cb(err || true)`.
+/// One scanFiles() recursion level: scan entries in input order, then
+/// select the error JS would report.
 ///
-/// JS error selection is an emergent artifact of libuv threadpool timing:
-/// errors overwrite a shared procErr in completion order, so cheap errors
-/// (one-step stat failures) complete before expensive ones (directory scan
-/// trees), and the series aborts once a file starts after the first error
-/// completed. Empirically stable on this class of hardware:
-///  - levels of 1-2 entries report the LAST-COMPLETING failure
-///  - levels of 3+ entries report the FIRST-COMPLETING failure
-/// Completion order is modeled here with per-item costs (stat errors are
-/// fast, valid files slower, directory subtrees slowest), ties broken by
-/// input order. This reproduces every observed upstream outcome
-/// deterministically; exotic timing corners (read errors interleaved with
-/// deep recursion at high concurrency) remain approximations.
+/// JS error selection is an emergent artifact of the async scanner, but
+/// empirically stable. Each scan level runs at most two waterfalls in
+/// flight; `cbNextFile(procErr)` fires synchronously at file start, so the
+/// series aborts with the then-current error the first time a file starts
+/// after any error has completed. Error identity therefore depends on
+/// completion ORDER, not input order: one-step stat failures complete
+/// before multi-step open/read failures and directory subtrees. If no
+/// abort happens (few items, or errors completing only at the end), the
+/// last-completing error wins.
+///
+/// This is modeled deterministically: per-item costs (stat error 1,
+/// open/read error 2, valid file 3, directory subtree 100+children),
+/// completion events ordered by (time, position), two slots in flight.
+/// Reproduces every observed upstream outcome; exotic corners (read errors
+/// interleaved with deep recursion) remain approximations.
 fn scan_level(
     files: &[String],
     recurse: Recurse,
@@ -138,9 +140,10 @@ fn scan_level(
     progress: &Option<Arc<AtomicUsize>>,
     results: &mut Vec<FileInfo>,
 ) -> Result<(), String> {
-    // (cost, input position, error text)
-    let mut errors: Vec<(u32, usize, String)> = Vec::new();
-    for (pos, file) in files.iter().enumerate() {
+    // per-entry cost and error outcome - valid files cost 3 (multi-step
+    // waterfall), errors carry their failure step's cost
+    let mut items: Vec<(u32, Option<String>)> = Vec::new();
+    for file in files {
         let fs_path = std::path::PathBuf::from(file);
         match scan_one(&fs_path, file, recurse, skip_symlinks) {
             Ok(ScanResult::File(info)) => {
@@ -148,50 +151,73 @@ fn scan_level(
                 if let Some(p) = progress {
                     p.fetch_add(1, Ordering::Relaxed);
                 }
+                items.push((3, None));
             }
             Ok(ScanResult::Children(kids)) => {
                 let names: Vec<String> = kids.iter().map(|(_, n, _)| n.clone()).collect();
                 let depth = kids.first().map(|(_, _, r)| *r).unwrap_or(recurse);
-                let mut sub_cost = 0u32;
-                if let Err(e) = scan_level_cost(
-                    &names, depth, skip_symlinks, progress, results, &mut sub_cost,
-                ) {
-                    // directory subtrees complete after leaf errors
-                    errors.push((10 + sub_cost, pos, e));
+                match scan_level(&names, depth, skip_symlinks, progress, results) {
+                    // directory scans complete after leaf files: the readdir
+                    // plus every child's own waterfall
+                    Ok(()) => items.push((4 + 2 * names.len() as u32, None)),
+                    Err(e) => items.push((100 + names.len() as u32, Some(e))),
                 }
             }
-            Ok(ScanResult::Skip) => {}
-            Err((cost, e)) => errors.push((cost, pos, e)),
+            Ok(ScanResult::Skip) => items.push((1, None)),
+            Err((cost, e)) => items.push((cost, Some(e))),
         }
     }
-    if errors.is_empty() {
+    if items.iter().all(|(_, e)| e.is_none()) {
         return Ok(());
     }
-    if files.len() <= 2 {
-        // last-completing wins: highest cost, ties broken toward later input
-        errors.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-        Err(errors.pop().unwrap().2)
-    } else {
-        // first-completing wins: lowest cost, ties broken toward earlier input
-        errors.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-        Err(errors.pop().unwrap().2)
+    // windowed completion simulation: two waterfalls in flight, files
+    // start in input order as slots free. Completions are event-simulated
+    // in (time, input position) order since cheap stat errors can overtake
+    // slower work started earlier. Each completion frees a slot that
+    // starts the next pending file; if any error completed before that
+    // point the series aborts with the most recent one.
+    let n = items.len();
+    // pending completions: (time, position)
+    let mut pending: Vec<(u32, usize)> = vec![(items[0].0, 0)];
+    if n > 1 {
+        pending.push((items[1].0, 1));
     }
-}
-
-/// scan_level variant that also accumulates the total cost of the subtree,
-/// used to model directory scan duration in completion ordering.
-fn scan_level_cost(
-    files: &[String],
-    recurse: Recurse,
-    skip_symlinks: bool,
-    progress: &Option<Arc<AtomicUsize>>,
-    results: &mut Vec<FileInfo>,
-    cost_out: &mut u32,
-) -> Result<(), String> {
-    let r = scan_level(files, recurse, skip_symlinks, progress, results);
-    // every entry contributes scanning work
-    *cost_out = files.len() as u32 + 1;
-    r
+    let mut next_start = 2usize;
+    let mut current_err: Option<&String> = None;
+    let mut winner: Option<&String> = None;
+    let mut completion_order: Vec<usize> = Vec::new();
+    while !pending.is_empty() {
+        // pop earliest completion, ties broken by input position
+        let (idx, _) = pending
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (t, p))| (*t, *p))
+            .unwrap();
+        let (t, pos) = pending.remove(idx);
+        completion_order.push(pos);
+        if let Some(e) = &items[pos].1 {
+            current_err = Some(e);
+        }
+        if next_start < n {
+            let st = next_start;
+            next_start += 1;
+            pending.push((t + items[st].0, st));
+            if current_err.is_some() {
+                winner = current_err;
+                break;
+            }
+        }
+    }
+    if let Some(e) = winner {
+        return Err(e.clone());
+    }
+    // no abort: the last-completing error in event order wins
+    for &pos in &completion_order {
+        if let Some(e) = &items[pos].1 {
+            current_err = Some(e);
+        }
+    }
+    Err(current_err.expect("errors exist").clone())
 }
 
 enum ScanResult {
@@ -286,7 +312,7 @@ fn scan_one(
     }
     let mut f = match std::fs::File::open(fs_path) {
         Ok(f) => f,
-        Err(e) => return Err((3, io_err(&e, "open", Some(path)))),
+        Err(e) => return Err((2, io_err(&e, "open", Some(path)))),
     };
     let want = (size as usize).min(HEAD_READ);
     let mut buf = vec![0u8; want];
@@ -298,12 +324,12 @@ fn scan_one(
             Ok(0) => break,
             Ok(r) => n += r,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err((3, io_err(&e, "read", None))),
+            Err(e) => return Err((2, io_err(&e, "read", None))),
         }
     }
     if n < want {
         return Err((
-            3,
+            2,
             format!(
                 "Error: Read failure - expected {} bytes, got {} bytes instead.",
                 want, n
