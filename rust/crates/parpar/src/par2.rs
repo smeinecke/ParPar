@@ -13,6 +13,7 @@
 use md5::{Digest, Md5};
 use parpar_backend::*;
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 /// Result for JS-thrown (string) errors, vs parpar_backend::Result.
 pub type JsResult<T> = std::result::Result<T, String>;
@@ -669,6 +670,23 @@ pub trait GfCtx {
     fn try_wait_for(&mut self, _proc_id: usize) -> Result<Option<ProcEvent>> {
         Ok(None)
     }
+    /// Poll for an event for a bounded time. Unlike `wait_for`, returning
+    /// None is not an error - callers can use the timeout as an opportunity
+    /// to retry work submission. This matters for composite backends whose
+    /// inner completion state is only advanced by caller-driven polling.
+    fn wait_for_timeout(&mut self, proc_id: usize, timeout: Duration) -> Result<Option<ProcEvent>> {
+        let start = Instant::now();
+        loop {
+            if let Some(ev) = self.try_wait_for(proc_id)? {
+                return Ok(Some(ev));
+            }
+            let elapsed = start.elapsed();
+            if elapsed >= timeout {
+                return Ok(None);
+            }
+            std::thread::sleep((timeout - elapsed).min(Duration::from_micros(200)));
+        }
+    }
     fn new_output_hasher(&mut self, regions: u32) -> Result<Box<dyn HasherOutput>>;
     fn new_input_hasher(
         &mut self,
@@ -1178,7 +1196,17 @@ impl<C: GfCtx> RecoveryGen<C> {
             if self.add_queue.is_empty() {
                 return Ok(());
             }
-            self.pump_one()?;
+            // Composite range backends advance completion only when their
+            // caller polls them. If no event arrives promptly, retry the
+            // queued add anyway - the retry is itself the poll which can
+            // free staging. An indefinite event wait can therefore deadlock
+            // even though the inner backend has already finished work.
+            if let Some(ev) = self
+                .ctx
+                .wait_for_timeout(self.proc_id, Duration::from_millis(1))?
+            {
+                self.handle_event(ev)?;
+            }
         }
     }
 
