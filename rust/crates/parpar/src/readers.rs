@@ -2,10 +2,9 @@
 //! `lib/filechunkreader.js` and `lib/fileseqreader.js`.
 //!
 //! The JS modules are callback-based over libuv I/O. The Rust pipeline is
-//! synchronous, so reads run inline and `cb_chunk`/`cb` are plain
-//! callbacks. `concurrency` in FileChunkReader only affects I/O overlap
-//! (JS delivery order is nondeterministic), so reads here are sequential
-//! while preserving per-file slice enumeration and buffer-pool semantics.
+//! synchronous, so `cb_chunk`/`cb` are plain callbacks. `concurrency` in
+//! FileChunkReader controls read overlap while delivery preserves per-file
+//! slice enumeration order and buffer-pool semantics.
 //! FileSeqReader keeps the shortest-hash-queue file preference and
 //! `requireChunk` read sizing.
 
@@ -127,6 +126,167 @@ fn read_at(f: &File, buf: &mut [u8], pos: u64) -> std::io::Result<usize> {
     }
 }
 
+/// Fill the requested buffer at `pos` unless EOF intervenes. Positional
+/// reads are permitted to return short counts even before EOF, so a single
+/// read_at call is not sufficient for fixed-width input chunks.
+fn read_full_at(f: &File, buf: &mut [u8], pos: u64) -> std::io::Result<usize> {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let n = read_at(f, &mut buf[done..], pos + done as u64)?;
+        if n == 0 {
+            break;
+        }
+        done += n;
+    }
+    Ok(done)
+}
+
+fn chunk_file_slices(file: &FileInfo, slice_size: u64, chunk_offset: u64) -> u64 {
+    if file.size == 0 || file.size <= chunk_offset {
+        0
+    } else {
+        (file.size - chunk_offset).div_ceil(slice_size)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ChunkWork {
+    seq: usize,
+    fidx: usize,
+    pos: u64,
+    slice: u64,
+    len: u64,
+}
+
+/// Lazily yields the same ordered work items the old implementation
+/// materialised up front. Avoiding the flat Vec keeps memory bounded for
+/// inputs with very many slices.
+struct ChunkIssuer<'a> {
+    files: &'a [FileInfo],
+    slice_size: u64,
+    chunk_size: u64,
+    chunk_offset: u64,
+    file_idx: usize,
+    slice_num: u64,
+    slices_left: u64,
+    next_seq: usize,
+}
+
+impl<'a> ChunkIssuer<'a> {
+    fn new(files: &'a [FileInfo], slice_size: u64, chunk_size: u64, chunk_offset: u64) -> Self {
+        ChunkIssuer {
+            files,
+            slice_size,
+            chunk_size,
+            chunk_offset,
+            file_idx: 0,
+            slice_num: 0,
+            slices_left: 0,
+            next_seq: 0,
+        }
+    }
+
+    fn next_item(&mut self) -> Option<ChunkWork> {
+        loop {
+            let file = self.files.get(self.file_idx)?;
+            let total = chunk_file_slices(file, self.slice_size, self.chunk_offset);
+            if total == 0 {
+                self.file_idx += 1;
+                continue;
+            }
+            if self.slices_left == 0 {
+                self.slice_num = 0;
+                self.slices_left = total;
+            }
+
+            let slice = self.slice_num;
+            let pos = slice * self.slice_size + self.chunk_offset;
+            // The final slice can be shorter than chunk_size. Every position
+            // issued here is inside the scanned file length, so a shorter
+            // read is an I/O truncation/error rather than valid input data.
+            let len = self.chunk_size.min(file.size - pos);
+            let item = ChunkWork {
+                seq: self.next_seq,
+                fidx: self.file_idx,
+                pos,
+                slice,
+                len,
+            };
+            self.next_seq += 1;
+            self.slice_num += 1;
+            self.slices_left -= 1;
+            if self.slices_left == 0 {
+                self.file_idx += 1;
+                self.slice_num = 0;
+            }
+            return Some(item);
+        }
+    }
+}
+
+struct ChunkFileSlot {
+    fd: Option<Arc<File>>,
+    open_err: Option<String>,
+}
+
+/// Lazily-opened per-file descriptor. Descriptors stay open only while that
+/// file has incomplete read items; the last completed item drops the shared
+/// Arc. Since work is issued in file order and only `concurrency` items are
+/// in flight, this bounds simultaneously open input files by the worker
+/// count instead of by the total input file count.
+struct ChunkFileState {
+    slot: Mutex<ChunkFileSlot>,
+    remaining: std::sync::atomic::AtomicU64,
+}
+
+impl ChunkFileState {
+    fn new(items: u64) -> Self {
+        ChunkFileState {
+            slot: Mutex::new(ChunkFileSlot {
+                fd: None,
+                open_err: None,
+            }),
+            remaining: std::sync::atomic::AtomicU64::new(items),
+        }
+    }
+
+    fn fd(&self, file: &FileInfo) -> Result<Arc<File>, String> {
+        let mut slot = self.slot.lock().unwrap();
+        if let Some(err) = &slot.open_err {
+            return Err(err.clone());
+        }
+        if let Some(fd) = &slot.fd {
+            return Ok(fd.clone());
+        }
+        match File::open(file.fs_path()) {
+            Ok(fd) => {
+                let fd = Arc::new(fd);
+                slot.fd = Some(fd.clone());
+                Ok(fd)
+            }
+            Err(e) => {
+                let err = crate::compat::fs_io_error(&e, "open", &file.name);
+                slot.open_err = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    /// One work item reached a terminal state (read, open error, or
+    /// cancellation). Every issued item must call this exactly once.
+    fn finish_item(&self) {
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.slot.lock().unwrap().fd = None;
+        }
+    }
+}
+
+struct ChunkDone {
+    item: ChunkWork,
+    result: Result<(Vec<u8>, usize), String>,
+    cancelled: bool,
+}
+
 /// `lib/filechunkreader.js` - per-file slice reads: `cb_chunk(file, data,
 /// slice_num)` per chunk. Files iterated in order; zero-size / offset-past
 /// -size files skipped. Reads `chunkSize` at `sliceNum*sliceSize +
@@ -155,88 +315,118 @@ pub fn file_chunk_reader(
             &no_throttle
         }
     };
-    // flat (file, slice) work list in delivery order
-    let mut work: Vec<(usize, u64, u64)> = Vec::new();
-    let mut fds: Vec<Option<File>> = Vec::with_capacity(files.len());
-    for (fidx, file) in files.iter().enumerate() {
-        if file.size == 0 || file.size <= chunk_offset {
-            fds.push(None);
-            continue;
-        }
-        let fd = match File::open(file.fs_path()) {
-            Ok(f) => f,
-            Err(e) => return Err(crate::compat::fs_io_error(&e, "open", &file.name)),
-        };
-        let num_slices = (file.size - chunk_offset + slice_size - 1) / slice_size;
-        for s in 0..num_slices {
-            work.push((fidx, s * slice_size + chunk_offset, s));
-        }
-        fds.push(Some(fd));
-    }
-    let nwork = work.len();
+
+    let states: Vec<ChunkFileState> = files
+        .iter()
+        .map(|f| ChunkFileState::new(chunk_file_slices(f, slice_size, chunk_offset)))
+        .collect();
+    let nwork: u64 = states
+        .iter()
+        .map(|st| st.remaining.load(Ordering::Relaxed))
+        .sum();
     if nwork == 0 {
         return Ok(());
     }
-    let workers = concurrency.clamp(1, 32).min(nwork);
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let (tx, rx) = std::sync::mpsc::channel::<(
-        usize,
-        Result<(Vec<u8>, usize), String>,
-        bool,
-    )>();
-    let work = &work;
-    let fds = &fds;
+    let workers = concurrency
+        .clamp(1, 32)
+        .min(usize::try_from(nwork).unwrap_or(usize::MAX));
+    let issuer = Mutex::new(ChunkIssuer::new(
+        files,
+        slice_size,
+        chunk_size,
+        chunk_offset,
+    ));
+    let (tx, rx) = std::sync::mpsc::channel::<ChunkDone>();
+    let states = &states;
+    let issuer = &issuer;
     std::thread::scope(|sc| {
         for _ in 0..workers {
-            let next = &next;
             let tx = tx.clone();
             let throttle = &*throttle;
             sc.spawn(move || loop {
-                let seq = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if seq >= nwork {
-                    break;
-                }
-                let (fidx, pos, _s) = work[seq];
-                let fd = fds[fidx].as_ref().unwrap();
-                // JS throttles inside the read worker before fs.read
-                let (cancelled, _done) = throttle.pass(chunk_size as f64);
-                if cancelled {
-                    let _ = tx.send((seq, Err(String::new()), true));
-                    continue;
-                }
-                let mut buf = pool.get();
-                // the pooled buffer may exceed chunk_size; n is the real
-                // byte count and travels as SliceBuf.len (buffered_process
-                // clamps to it) so stale pool bytes past n stay invisible
-                let r = match read_at(fd, &mut buf[..chunk_size as usize], pos) {
-                    Ok(n) => Ok((buf, n)),
-                    Err(e) => {
-                        pool.put(buf);
-                        Err(crate::compat::fs_io_error(&e, "read", &files[fidx].name))
+                let item = {
+                    let mut issuer = issuer.lock().unwrap();
+                    match issuer.next_item() {
+                        Some(item) => item,
+                        None => break,
                     }
                 };
-                let _ = tx.send((seq, r, false));
+                let state = &states[item.fidx];
+                // JS throttles inside the read worker before fs.read. The
+                // throttle uses the requested chunk width even for the
+                // final short slice, matching filechunkreader.js.
+                let (cancelled, _done) = throttle.pass(chunk_size as f64);
+                if cancelled {
+                    state.finish_item();
+                    let _ = tx.send(ChunkDone {
+                        item,
+                        result: Err(String::new()),
+                        cancelled: true,
+                    });
+                    continue;
+                }
+                let fd = match state.fd(&files[item.fidx]) {
+                    Ok(fd) => fd,
+                    Err(e) => {
+                        state.finish_item();
+                        let _ = tx.send(ChunkDone {
+                            item,
+                            result: Err(e),
+                            cancelled: false,
+                        });
+                        continue;
+                    }
+                };
+                let mut buf = pool.get();
+                let want = item.len as usize;
+                let result = match read_full_at(&fd, &mut buf[..want], item.pos) {
+                    Ok(n) if n == want => Ok((buf, n)),
+                    Ok(n) => {
+                        pool.put(buf);
+                        Err(format!(
+                            "Read failure - expected {} bytes, got {} bytes instead.",
+                            want, n
+                        ))
+                    }
+                    Err(e) => {
+                        pool.put(buf);
+                        Err(crate::compat::fs_io_error(
+                            &e,
+                            "read",
+                            &files[item.fidx].name,
+                        ))
+                    }
+                };
+                state.finish_item();
+                let _ = tx.send(ChunkDone {
+                    item,
+                    result,
+                    cancelled: false,
+                });
             });
         }
         drop(tx);
-        // deliver in work order; out-of-order arrivals park in the map
-        let mut pend: std::collections::BTreeMap<
-            usize,
-            (Result<(Vec<u8>, usize), String>, bool),
-        > = std::collections::BTreeMap::new();
+        // deliver in issue order; out-of-order arrivals park in the map
+        let mut pend: std::collections::BTreeMap<usize, ChunkDone> =
+            std::collections::BTreeMap::new();
         let mut want = 0usize;
         let mut read_err: Option<String> = None;
-        for (seq, r, cancelled) in rx {
-            pend.insert(seq, (r, cancelled));
-            while let Some((r, cancelled)) = pend.remove(&want) {
-                match r {
+        for done in rx {
+            pend.insert(done.item.seq, done);
+            while let Some(done) = pend.remove(&want) {
+                match done.result {
                     Ok((buf, n)) => {
-                        let (fidx, _pos, s) = work[want];
-                        cb_chunk(&files[fidx], fidx, buf, n, s);
+                        cb_chunk(
+                            &files[done.item.fidx],
+                            done.item.fidx,
+                            buf,
+                            n,
+                            done.item.slice,
+                        );
                     }
                     Err(e) => {
                         // cancelled slots carry an empty error and only skip
-                        if !cancelled && read_err.is_none() {
+                        if !done.cancelled && read_err.is_none() {
                             read_err = Some(e);
                         }
                     }
@@ -257,9 +447,13 @@ pub fn file_chunk_reader(
 pub struct FileReaderData {
     /// index into the reader's `files` (JS `file.info`)
     pub file_index: usize,
-    /// the chunk data (`buffer.slice(0, len)` in JS; owned here - the pool
-    /// gets an equivalent-length fresh buffer on release)
+    /// backing storage for the chunk. This is the full pooled read buffer,
+    /// not the JS-style short view: bytes past `len` are meaningless and
+    /// must not be hashed or processed. Keeping the backing full-sized lets
+    /// short final chunks return to the pool (JS keeps `_readerBuffer`).
     pub buffer: Vec<u8>,
+    /// meaningful bytes read into `buffer` (the length of the JS view)
+    pub len: usize,
     /// position of this chunk in the file
     pub pos: u64,
     /// sub-chunk boundaries (reqChunk mode) - byte offsets within buffer
@@ -735,6 +929,7 @@ impl FileSeqReader {
             let mut ret = FileReaderData {
                 file_index: info,
                 buffer: Vec::new(),
+                len: n,
                 pos,
                 chunks,
                 reader_slot: st.open_files[file_idx].slot,
@@ -745,9 +940,9 @@ impl FileSeqReader {
                 file_md5: None,
                 block_states: Vec::new(),
             };
-            // JS hands out a view of the buffer and returns it via
-            // hashed+release; deliver the buffer itself
-            buffer.truncate(n);
+            // JS hands out a view of the buffer but returns the original
+            // full backing allocation through `_readerBuffer`. Keep the
+            // backing full-sized here as well; `len` is the view length.
             ret.buffer = buffer;
             drop(st);
             if tx.send(Ok(ret)).is_err() {
@@ -789,8 +984,10 @@ impl FileSeqReader {
                         });
                         let _t = std::time::Instant::now();
                         match lp {
-                            LaneProd::File(c) => c.update(&data.buffer),
-                            LaneProd::States(p) => p.update(&data.buffer, &mut data.block_states),
+                            LaneProd::File(c) => c.update(&data.buffer[..data.len]),
+                            LaneProd::States(p) => {
+                                p.update(&data.buffer[..data.len], &mut data.block_states)
+                            }
                         }
                         _upd += _t.elapsed();
                         if data.eof {

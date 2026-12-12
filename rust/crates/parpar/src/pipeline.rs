@@ -704,7 +704,7 @@ impl<'a, C: GfCtx + Clone> GenDriver<'a, C> {
                             f.set_file_md5(&d);
                         }
                         let _t = std::time::Instant::now();
-                        let r = f.process_hash(&data.buffer);
+                        let r = f.process_hash(&data.buffer[..data.len]);
                         _th += _t.elapsed();
                         if let Err(e) = r {
                             res = Err(e.to_string());
@@ -715,7 +715,7 @@ impl<'a, C: GfCtx + Clone> GenDriver<'a, C> {
 
                     if self.gen.opts.recovery_slices_res < 1.0 {
                         let to =
-                            (data.pos + data.buffer.len() as u64) as f64
+                            (data.pos + data.len as u64) as f64
                                 / self.gen.opts.slice_size;
                         let to_base = to.floor();
                         let mut sp =
@@ -752,7 +752,7 @@ impl<'a, C: GfCtx + Clone> GenDriver<'a, C> {
                             slice_pos = Some(sp);
                             cb_progress(Progress::ProcessingSlice(fidx, sp));
                             let end = (*ch + chunk_size).min(fsize) as usize;
-                            let end = end.min(data.buffer.len());
+                            let end = end.min(data.len);
                             let buf =
                                 data.buffer[*ch as usize..end].to_vec();
                             let c = self.chunker.as_mut().unwrap();
@@ -776,7 +776,7 @@ impl<'a, C: GfCtx + Clone> GenDriver<'a, C> {
                         }
                         let slice_pos = data.pos / slice_size;
                         let num_slices =
-                            (data.buffer.len() as u64 + slice_size - 1)
+                            (data.len as u64 + slice_size - 1)
                                 / slice_size;
                         let file_ns = self.gen.par2.files[fidx].num_slices;
                         // JS Math.min allows negative; saturate so a
@@ -786,7 +786,7 @@ impl<'a, C: GfCtx + Clone> GenDriver<'a, C> {
                         if num_slices != expected {
                             res = Err(format!(
                                 "Data read failure: read {} bytes ({} slices) but expected {} slices",
-                                data.buffer.len(), num_slices, expected
+                                data.len, num_slices, expected
                             ));
                             return;
                         }
@@ -794,9 +794,9 @@ impl<'a, C: GfCtx + Clone> GenDriver<'a, C> {
                         // slice (readSize == sliceSize, the common large-slice
                         // case) hands the buffer over instead of memcpy'ing
                         // it out - multi-slice reads still slice out copies
-                        if num_slices == 1 && data.buffer.len() == slice_size as usize {
+                        if num_slices == 1 && data.len == slice_size as usize {
                             cb_progress(Progress::ProcessingSlice(fidx, slice_pos));
-                            let len = data.buffer.len();
+                            let len = data.len;
                             let buf =
                                 SliceBuf::new(std::mem::take(&mut data.buffer).into_boxed_slice(), len)
                                     .with_reclaim(data.buf_reclaimer());
@@ -818,7 +818,7 @@ impl<'a, C: GfCtx + Clone> GenDriver<'a, C> {
                             );
                             let bp = (i * slice_size) as usize;
                             let end =
-                                (bp + slice_size as usize).min(data.buffer.len());
+                                (bp + slice_size as usize).min(data.len);
                             let slice = data.buffer[bp..end].to_vec();
                             let len = slice.len();
                             let buf =

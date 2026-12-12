@@ -63,6 +63,34 @@ fn chunk_reader_enumerates_slices() {
 }
 
 #[test]
+fn chunk_reader_rejects_truncated_input() {
+    let dir = std::env::temp_dir().join(format!("pp_cr_trunc_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("short.bin");
+    std::fs::write(&path, b"abc").unwrap();
+    // Simulate truncation/mis-scan after metadata collection: the promised
+    // fourth byte is not actually readable and must not be zero-padded.
+    let files = vec![FileInfo {
+        name: path.to_string_lossy().into_owned(),
+        fs_path: Some(path),
+        display_name: None,
+        full_path: None,
+        size: 4,
+        md5_16k: [0; 16],
+        md5: None,
+    }];
+    let pool = BufferPool::new(vec![], 4, 1);
+    let mut delivered = 0;
+    let err = file_chunk_reader(&files, 4, 4, 0, &pool, 1, None, |_f, _i, buf, _n, _s| {
+        delivered += 1;
+        pool.put(buf);
+    })
+    .unwrap_err();
+    assert!(err.contains("Read failure"), "{err}");
+    assert_eq!(delivered, 0);
+}
+
+#[test]
 fn buffer_pool_reuse_and_cap() {
     let pool = BufferPool::new(vec![], 100, 2);
     let a = pool.get();
@@ -88,9 +116,9 @@ fn seq_reader_streams_in_order() {
     let mut bufs = Vec::new();
     r.run(None, |res| {
         let mut d = res.unwrap();
-        assert!(d.buffer.iter().all(|&b| b == 7));
-        assert!(d.buffer.len() <= 4096);
-        bufs.push((d.file_index, d.pos, d.buffer.len()));
+        assert!(d.buffer[..d.len].iter().all(|&b| b == 7));
+        assert!(d.len <= 4096);
+        bufs.push((d.file_index, d.pos, d.len));
         d.hashed();
         d.release();
     })
@@ -104,6 +132,33 @@ fn seq_reader_streams_in_order() {
         bufs.iter().map(|b| b.2).collect::<Vec<_>>(),
         vec![4096, 4096, 1808, 4096, 904]
     );
+}
+
+#[test]
+fn seq_reader_short_final_chunks_do_not_starve_pool() {
+    // exactly max_bufs files with short final reads previously consumed all
+    // logical pool slots: truncated backing buffers were dropped while
+    // buf_count still counted them, leaving the producer asleep forever
+    let dir = std::env::temp_dir().join(format!("pp_sr_short_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let files = mk_files(&dir, &[("a.bin", 10), ("b.bin", 10)]);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut r = FileSeqReader::new(files, 1024, 2);
+        let mut chunks = 0usize;
+        let res = r.run(None, |res| {
+            let mut d = res.unwrap();
+            chunks += 1;
+            d.hashed();
+            d.release();
+        });
+        let _ = done_tx.send((res, chunks));
+    });
+    let (res, chunks) = done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("reader starved on short final chunks");
+    res.unwrap();
+    assert_eq!(chunks, 2);
 }
 
 #[test]
