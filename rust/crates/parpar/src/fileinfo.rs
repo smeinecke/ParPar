@@ -119,28 +119,10 @@ pub fn file_info(
 /// select the error JS would report.
 ///
 /// JS error selection is an emergent artifact of the async scanner, but
-/// empirically stable. The scanner is `async.eachSeries` throttled only by
-/// a two-buffer pool: a file starts as soon as a buffer frees, and
-/// `cbNextFile(procErr)` at file start aborts the series with the error
-/// most recently completed at that point. Two timelines matter
-/// separately:
-///
-/// - slot occupancy: how long an item holds its buffer. Leaf files hold
-///   it for their whole waterfall (stat/open/read/md5/close), but a
-///   directory releases it right after readdir - the recursive child scan
-///   proceeds in the background without occupying the parent's slot.
-/// - error visibility: when an error becomes the current procErr. Leaf
-///   errors are visible the moment their waterfall completes (which also
-///   frees the slot); a directory's recursive error surfaces only when
-///   the child scan fully completes, long after the slot was released.
-///
-/// If no file ever starts after an error completes, the scan finishes
-/// normally and the last-completing error wins.
-///
-/// Costs are waterfall-step counts (stat error 1, open/read error 2,
-/// empty file 1, valid file 5, directory slot 2). Reproduces every
-/// observed upstream outcome; the recursive-error timing itself stays an
-/// approximation (100 + child count).
+/// empirically stable. The scan is simulated below as a discrete-event
+/// system mirroring the JS control flow: see scan_error_simulation for
+/// the model. This function performs the real scan serially (input
+/// order, depth-first) and builds the cost tree the simulation needs.
 fn scan_level(
     files: &[String],
     recurse: Recurse,
@@ -148,8 +130,7 @@ fn scan_level(
     progress: &Option<Arc<AtomicUsize>>,
     results: &mut Vec<FileInfo>,
 ) -> Result<(), String> {
-    // per-item: (slot cost, error visibility time, error text)
-    let mut items: Vec<(u32, Option<u32>, Option<String>)> = Vec::new();
+    let mut items: Vec<SimItem> = Vec::new();
     for file in files {
         let fs_path = std::path::PathBuf::from(file);
         match scan_one(&fs_path, file, recurse, skip_symlinks) {
@@ -161,92 +142,338 @@ fn scan_level(
                 if let Some(p) = progress {
                     p.fetch_add(1, Ordering::Relaxed);
                 }
-                items.push((cost, None, None));
+                items.push(SimItem::leaf(cost, None));
             }
             Ok(ScanResult::Children(kids)) => {
                 let names: Vec<String> = kids.iter().map(|(_, n, _)| n.clone()).collect();
                 let depth = kids.first().map(|(_, _, r)| *r).unwrap_or(recurse);
-                match scan_level(&names, depth, skip_symlinks, progress, results) {
-                    Ok(()) => items.push((2, None, None)),
-                    // the slot frees after readdir; the recursive error
-                    // surfaces only when the child scan fully completes
-                    Err(e) => items.push((2, Some(100 + names.len() as u32), Some(e))),
+                let sub = scan_level_items(&names, depth, skip_symlinks, progress, results);
+                items.push(SimItem::Dir { children: sub });
+            }
+            Ok(ScanResult::Skip) => items.push(SimItem::leaf(1, None)),
+            Err((cost, e)) => items.push(SimItem::leaf(cost, Some((cost, e)))),
+        }
+    }
+    finish_level(items)
+}
+
+/// scan_level variant that also yields the simulation items for enclosing
+/// directory nodes.
+fn scan_level_items(
+    files: &[String],
+    recurse: Recurse,
+    skip_symlinks: bool,
+    progress: &Option<Arc<AtomicUsize>>,
+    results: &mut Vec<FileInfo>,
+) -> Vec<SimItem> {
+    let mut items: Vec<SimItem> = Vec::new();
+    for file in files {
+        let fs_path = std::path::PathBuf::from(file);
+        match scan_one(&fs_path, file, recurse, skip_symlinks) {
+            Ok(ScanResult::File(info)) => {
+                let cost = if info.size == 0 { 1 } else { 5 };
+                results.push(info);
+                if let Some(p) = progress {
+                    p.fetch_add(1, Ordering::Relaxed);
+                }
+                items.push(SimItem::leaf(cost, None));
+            }
+            Ok(ScanResult::Children(kids)) => {
+                let names: Vec<String> = kids.iter().map(|(_, n, _)| n.clone()).collect();
+                let depth = kids.first().map(|(_, _, r)| *r).unwrap_or(recurse);
+                let sub = scan_level_items(&names, depth, skip_symlinks, progress, results);
+                items.push(SimItem::Dir { children: sub });
+            }
+            Ok(ScanResult::Skip) => items.push(SimItem::leaf(1, None)),
+            Err((cost, e)) => items.push(SimItem::leaf(cost, Some((cost, e)))),
+        }
+    }
+    items
+}
+
+/// The scan tree for one level: leaves carry their waterfall step cost
+/// and error outcome; directories carry their own scan subtree.
+enum SimItem {
+    Leaf {
+        cost: u32,
+        error: Option<(u32, String)>, // (step at which it fails, text)
+    },
+    Dir {
+        children: Vec<SimItem>,
+    },
+}
+
+impl SimItem {
+    fn leaf(cost: u32, error: Option<(u32, String)>) -> Self {
+        SimItem::Leaf { cost, error }
+    }
+}
+
+fn finish_level(items: Vec<SimItem>) -> Result<(), String> {
+    if let Some(err) = scan_error_simulation(&items) {
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Discrete-event simulation of the JS scanner's error selection.
+///
+/// The scanner is a set of nested `async.eachSeries` levels throttled by
+/// a single shared two-buffer pool with FIFO grants. Within a level the
+/// series advances to the next file synchronously each time a buffer is
+/// granted, so every level queues buffer requests for its files in input
+/// order as fast as grants arrive. A leaf file holds its buffer for the
+/// whole waterfall; a directory releases it right after readdir and its
+/// recursive scan then queues its own children into the same pool.
+/// `cbNextFile(procErr)` fires at each file start and aborts the series
+/// with the level's then-current error - and error completions overwrite
+/// procErr continuously, so the abort reports whichever error completed
+/// most recently, not necessarily the first. Levels that finish without
+/// an abort report their last-completing error. Recursive errors surface
+/// at the parent when the child level completes (at its own abort
+/// instant or final completion).
+///
+/// Costs are waterfall step counts (stat error 1, open/read error 2,
+/// empty file 1, valid file 5, directory readdir 2). Simultaneous events
+/// process in the order they would have been queued: earlier-starting
+/// work first. This reproduces every observed upstream outcome, though
+/// pathological interleavings remain approximations of real async timing.
+///
+/// Note: cases where a recursive scan error races a top-level error are
+/// nondeterministic in JS itself (libuv threadpool scheduling decides
+/// which lands first; repeated runs of e.g. `[valid, dir-with-bad-link,
+/// m1, m2]` alternate between the bad-link error and m1). The simulation
+/// deterministically reports one of the plausible outcomes.
+fn scan_error_simulation(items: &[SimItem]) -> Option<String> {
+    fn any_error(items: &[SimItem]) -> bool {
+        items.iter().any(|it| match it {
+            SimItem::Leaf { error: Some(_), .. } => true,
+            SimItem::Dir { children } => any_error(children),
+            _ => false,
+        })
+    }
+    if !any_error(items) {
+        return None;
+    }
+
+    // Discrete-event simulation. Levels queue buffer requests strictly one
+    // file at a time: eachSeries only advances to file i+1 after file i's
+    // request is GRANTED (cbNextFile fires inside the pool callback), so
+    // the interleaving of recursion children against parent siblings in
+    // the FIFO queue is timing-dependent and must be modeled exactly.
+    use std::collections::VecDeque;
+
+    struct Level {
+        items: Vec<SimItem>,
+        next_queue: usize,
+        files_left: usize,
+        proc_err: Option<String>,
+        done: bool,
+        error_out: Option<String>,
+    }
+
+    enum EvKind {
+        LeafDone { level: usize, idx: usize },
+        DirExpanded { level: usize, idx: usize },
+        LevelDone { level: usize },
+    }
+
+    fn item_cost(item: &SimItem) -> u32 {
+        match item {
+            SimItem::Leaf { cost, error } => error.as_ref().map(|(c, _)| *c).unwrap_or(*cost),
+            SimItem::Dir { .. } => 2,
+        }
+    }
+
+    let mut levels: Vec<Level> = vec![Level {
+        items: clone_items(items),
+        next_queue: 0,
+        files_left: items.len(),
+        proc_err: None,
+        done: false,
+        error_out: None,
+    }];
+    let mut level_parent: Vec<(usize, usize)> = vec![(usize::MAX, usize::MAX)];
+
+    let mut pool_free = 2u32;
+    // FIFO of (level, idx) buffer requests, plus per-level flags of what
+    // is already queued so each level has at most one pending request
+    let mut waiting: VecDeque<(usize, usize)> = VecDeque::new();
+    let mut events: Vec<(u32, u64, EvKind)> = Vec::new();
+    let mut seq: u64 = 0;
+    let now = 0u32;
+
+    // queue file 0 of the root level if it exists
+    if !levels[0].items.is_empty() {
+        waiting.push_back((0, 0));
+        levels[0].next_queue = 1;
+    } else {
+        return None;
+    }
+
+    // process grants one at a time at the current instant; after each
+    // grant the series advances and the level's next file joins the tail
+    // of the queue (this ordering is observable in pool competition)
+    // grant a single waiter: the pool hands a freed buffer to the queue
+    // head synchronously, and the whole cascade - waterfall launch,
+    // cbNextFile, series advancement, next request - plays out before
+    // anything else in the same instant
+    macro_rules! grant_one {
+        ($now:expr) => {
+            if pool_free > 0 && !waiting.is_empty() {
+                let (lv, idx) = waiting.pop_front().expect("non-empty");
+                if !levels[lv].done {
+                    let aborted_now = levels[lv].proc_err.is_some();
+                    pool_free -= 1;
+                    let cost = item_cost(&levels[lv].items[idx]);
+                    // the waterfall launches regardless - even when this
+                    // start aborts the series, the file itself still runs
+                    match &levels[lv].items[idx] {
+                        SimItem::Dir { .. } => events.push(($now + cost, seq, EvKind::DirExpanded { level: lv, idx })),
+                        _ => events.push(($now + cost, seq, EvKind::LeafDone { level: lv, idx })),
+                    }
+                    seq += 1;
+                    if aborted_now {
+                        // cbNextFile(procErr): the series aborts; the level
+                        // is done at this instant with the then-current
+                        // error and no further files of it are ever queued
+                        levels[lv].done = true;
+                        levels[lv].error_out = levels[lv].proc_err.clone();
+                        waiting.retain(|(l, _)| *l != lv);
+                        events.push(($now, seq, EvKind::LevelDone { level: lv }));
+                        seq += 1;
+                    } else {
+                        // series advances: queue the next file of this level
+                        let nq = levels[lv].next_queue;
+                        if nq < levels[lv].items.len() {
+                            waiting.push_back((lv, nq));
+                            levels[lv].next_queue = nq + 1;
+                        }
+                    }
                 }
             }
-            Ok(ScanResult::Skip) => items.push((1, None, None)),
-            Err((cost, e)) => items.push((cost, Some(cost), Some(e))),
+        };
+    }
+    macro_rules! grant_pass {
+        ($now:expr) => {
+            while pool_free > 0 && !waiting.is_empty() {
+                grant_one!($now);
+            }
+        };
+    }
+
+    grant_pass!(now);
+    let mut final_error: Option<String> = None;
+    let mut guard = 0u32;
+    loop {
+        guard += 1;
+        if guard > 2_000_000 {
+            break;
         }
-    }
-    if items.iter().all(|(_, _, e)| e.is_none()) {
-        return Ok(());
-    }
-    // event simulation over the two-buffer pool. Two file slots start at
-    // t0; every slot-free starts the next pending file at that instant.
-    // Error visibility and slot-freeing coincide for leaf errors (the
-    // completion handler sets procErr and then returns the buffer), so
-    // error events at the same timestamp process first.
-    #[derive(Clone, Copy, PartialEq, PartialOrd)]
-    enum Ev {
-        Error = 0,
-        SlotFree = 1,
-    }
-    let n = items.len();
-    // start times: file 0/1 at 0; file i starts when the i-1th slot frees
-    let mut pending: Vec<(u32, Ev, usize)> = Vec::new();
-    for i in 0..2.min(n) {
-        let st = 0u32;
-        pending.push((st + items[i].0, Ev::SlotFree, i));
-        if let (Some(et), Some(_)) = (items[i].1, &items[i].2) {
-            pending.push((st + et, Ev::Error, i));
+        if events.is_empty() {
+            break;
         }
-    }
-    // index of next file to start: files 0,1 already started when present
-    let mut to_start = if n >= 2 { 2 } else { n };
-    let mut winner: Option<String> = None;
-    let mut current_err: Option<String> = None;
-    let mut err_order: Vec<usize> = Vec::new();
-    while !pending.is_empty() {
-        // pop earliest by (time, pos, kind): simultaneous completions
-        // process in input order, and within one file's completion the
-        // error lands before the buffer release starts the next file
-        let (idx, _) = pending
+        let (ei, _) = events
             .iter()
             .enumerate()
-            .min_by_key(|(_, (t, k, p))| (*t, *p, *k as u8))
-            .unwrap();
-        let (t, kind, pos) = pending.remove(idx);
-        match kind {
-            Ev::Error => {
-                current_err = items[pos].2.clone();
-                err_order.push(pos);
-            }
-            Ev::SlotFree => {
-                if to_start < n {
-                    let st = to_start;
-                    to_start += 1;
-                    pending.push((t + items[st].0, Ev::SlotFree, st));
-                    if let (Some(et), Some(_)) = (items[st].1, &items[st].2) {
-                        pending.push((t + et, Ev::Error, st));
+            .min_by_key(|(_, (t, s, _))| (*t, *s))
+            .expect("non-empty");
+        let (t, _, ev) = events.remove(ei);
+        let now = t;
+        match ev {
+            EvKind::LeafDone { level, idx } => {
+                let errtext = match &levels[level].items[idx] {
+                    SimItem::Leaf { error: Some((_, text)), .. } => Some(text.clone()),
+                    _ => None,
+                };
+                if let Some(text) = errtext {
+                    levels[level].proc_err = Some(text);
+                }
+                pool_free += 1;
+                if !levels[level].done {
+                    levels[level].files_left -= 1;
+                    if levels[level].files_left == 0 {
+                        levels[level].done = true;
+                        levels[level].error_out = levels[level].proc_err.clone();
+                        events.push((now, seq, EvKind::LevelDone { level }));
+                        seq += 1;
                     }
-                    if let Some(e) = &current_err {
-                        winner = Some(e.clone());
-                        break;
+                }
+            }
+            EvKind::DirExpanded { level, idx } => {
+                pool_free += 1;
+                // bufs.put fires before scanFiles recurses: the freed
+                // buffer's grant cascade (including any series advancement
+                // queueing more top-level files) completes before the
+                // recursion's first child request reaches the queue
+                grant_one!(now);
+                let children = match &levels[level].items[idx] {
+                    SimItem::Dir { children } => clone_items(children),
+                    _ => unreachable!(),
+                };
+                let nchild = children.len();
+                let child_lv = levels.len();
+                levels.push(Level {
+                    items: children,
+                    next_queue: 0,
+                    files_left: nchild,
+                    proc_err: None,
+                    done: false,
+                    error_out: None,
+                });
+                level_parent.push((level, idx));
+                if nchild == 0 {
+                    levels[child_lv].done = true;
+                    events.push((now, seq, EvKind::LevelDone { level: child_lv }));
+                    seq += 1;
+                } else {
+                    // recursion queues its first child synchronously
+                    waiting.push_back((child_lv, 0));
+                    levels[child_lv].next_queue = 1;
+                }
+            }
+            EvKind::LevelDone { level } => {
+                if level == 0 {
+                    final_error = levels[0].error_out.clone();
+                    break;
+                }
+                let (plv, _) = level_parent[level];
+                if plv == usize::MAX {
+                    continue;
+                }
+                let err = levels[level].error_out.clone();
+                if !levels[plv].done {
+                    if let Some(e) = err {
+                        levels[plv].proc_err = Some(e);
+                    }
+                    levels[plv].files_left -= 1;
+                    if levels[plv].files_left == 0 {
+                        levels[plv].done = true;
+                        levels[plv].error_out = levels[plv].proc_err.clone();
+                        events.push((now, seq, EvKind::LevelDone { level: plv }));
+                        seq += 1;
                     }
                 }
             }
         }
+        grant_pass!(now);
     }
-    if let Some(e) = winner {
-        return Err(e);
-    }
-    // no abort: the last-completing error in event order wins
-    if let Some(&pos) = err_order.last() {
-        return Err(items[pos].2.clone().expect("errors exist"));
-    }
-    Err(items
+    final_error
+}
+
+fn clone_items(items: &[SimItem]) -> Vec<SimItem> {
+    items
         .iter()
-        .find_map(|(_, _, e)| e.clone())
-        .expect("errors exist"))
+        .map(|it| match it {
+            SimItem::Leaf { cost, error } => SimItem::Leaf {
+                cost: *cost,
+                error: error.clone(),
+            },
+            SimItem::Dir { children } => SimItem::Dir {
+                children: clone_items(children),
+            },
+        })
+        .collect()
 }
 
 enum ScanResult {
