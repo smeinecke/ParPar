@@ -362,6 +362,54 @@ fn cli_chunked_backpressure_does_not_deadlock() {
     }
 }
 
+/// Node raises the soft file-descriptor limit toward the hard limit at
+/// startup. PAR2 generation can legitimately keep hundreds of volume files
+/// open, so the Rust CLI must do the same when the hard limit permits it.
+#[cfg(unix)]
+#[test]
+fn cli_many_volumes_raises_fd_limit_like_node() {
+    unsafe {
+        let mut lim: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 || lim.rlim_max <= 64 {
+            eprintln!("hard fd limit too low - skipping");
+            return;
+        }
+    }
+
+    let rust_bin = PathBuf::from(env!("CARGO_BIN_EXE_parpar"));
+    let dir = std::env::temp_dir().join("e2e_manyvol_fd");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("in")).unwrap();
+    std::fs::write(dir.join("in/a.bin"), vec![0x61u8; 6000]).unwrap();
+
+    let script = format!(
+        "ulimit -Sn 64; exec '{}' -q -O -o out -s 32B -r 1l -p 2 in/a.bin",
+        rust_bin.to_string_lossy().replace('\'', "'\\''")
+    );
+    let out = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "generation failed under soft fd limit:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let volumes = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter(|ent| {
+            ent.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".par2")
+        })
+        .count();
+    assert!(volumes > 64, "expected many output volumes, got {volumes}");
+}
+
 /// CLI-level error parity vs the JS CLI: identical exit codes and stderr
 /// for missing files, bad specs, unknown flags. Skips without node.
 #[test]

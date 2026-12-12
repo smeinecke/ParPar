@@ -70,7 +70,40 @@ fn os_arg(s: &std::ffi::OsString) -> String {
     s.to_string_lossy().into_owned()
 }
 
+/// Node.js raises the soft RLIMIT_NOFILE at process startup (binary-searching
+/// when the hard limit is unlimited). The CLI inherits dozens to thousands of
+/// concurrently open recovery volumes from the reference design, so mirror
+/// that initialization exactly on POSIX targets.
+#[cfg(unix)]
+fn raise_fd_limit() {
+    unsafe {
+        let mut lim: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 || lim.rlim_cur == lim.rlim_max {
+            return;
+        }
+        let mut min = lim.rlim_cur;
+        let mut max: libc::rlim_t = 1 << 20;
+        if lim.rlim_max != libc::RLIM_INFINITY {
+            min = lim.rlim_max;
+            max = lim.rlim_max;
+        }
+        loop {
+            lim.rlim_cur = min + (max - min) / 2;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) != 0 {
+                max = lim.rlim_cur;
+            } else {
+                min = lim.rlim_cur;
+            }
+            if min + 1 >= max {
+                break;
+            }
+        }
+    }
+}
+
 fn main() {
+    #[cfg(unix)]
+    raise_fd_limit();
     let args: Vec<String> = std::env::args_os().skip(1).map(|s| os_arg(&s)).collect();
     // dev-only scaffold until the pipeline lands
     if args.first().map(|s| s.as_str()) == Some("selftest") {
