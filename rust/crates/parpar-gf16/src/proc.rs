@@ -1033,12 +1033,14 @@ impl GfProc for NativeGfProc {
             .unwrap()
             .pop()
             .unwrap_or_default();
-        packed.clear();
-        packed.reserve(plen);
-        // every kernel prepare() fully writes dst[..plen] (packed data or
-        // explicit zero-pad) so initialising from the pool is unobservable
-        unsafe {
-            packed.set_len(plen);
+        // Pooled vectors keep their length, so this is normally only a
+        // length adjustment. Never use set_len here: a fresh vector's
+        // allocation is uninitialized and prepare() runs only after the
+        // slice has been exposed to safe Rust.
+        if packed.len() < plen {
+            packed.resize(plen, 0);
+        } else {
+            packed.truncate(plen);
         }
         self.kernel.prepare(&mut packed, &buf.data[..buf.len]);
         // the raw input is packed now - the storage isn't needed by the
