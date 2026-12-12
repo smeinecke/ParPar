@@ -286,10 +286,13 @@ pub fn par2_ext(
 // option + packet types
 // ---------------------------------------------------------------------------
 
-/// One `o.openclDevices` entry - JS defaults applied:
-/// `{platform: null, device: null, ratio: null, memoryLimit: null, method:
-///   null, input_batchsize: 0, target_iters: 0, target_grouping: 0,
-///   minChunkSize: 32768}`.
+/// One `o.openclDevices` entry. The JS comment in par2gen.js documents
+/// per-device defaults (`minChunkSize: 32768` etc.) but they are never
+/// actually applied: CLI-built specs only carry explicitly given keys, so
+/// unspecified numeric fields are `undefined` and propagate through the
+/// distribution arithmetic as NaN. NaN is therefore the faithful
+/// representation of "unspecified" here (the compat layer mirrors JS NaN
+/// semantics in `truthy`/`js_math_max`/`js_math_min`).
 #[derive(Debug, Clone)]
 pub struct OclDevOpt {
     pub platform: i32,
@@ -304,10 +307,14 @@ pub struct OclDevOpt {
     pub input_batchsize: i32,
     pub target_iters: i32,
     pub target_grouping: i32,
+    /// JS `minChunkSize` - NaN when unspecified (see struct docs).
     pub min_chunk_size: f64,
-    // solver outputs
-    pub slice_offset: u64,
-    pub slice_size: u64,
+    // solver outputs - f64 because JS slice assignment arithmetic can yield
+    // NaN (undefined ratio) or negative values; conversion to the integer
+    // backend spec happens at the boundary (`as u64` - NaN/negative become 0,
+    // which is where Rust deliberately diverges from the JS crash)
+    pub slice_offset: f64,
+    pub slice_size: f64,
     /// `cksum_method = gfInfo.id` - resolved GF method index.
     pub cksum_method: i32,
 }
@@ -323,9 +330,9 @@ impl Default for OclDevOpt {
             input_batchsize: 0,
             target_iters: 0,
             target_grouping: 0,
-            min_chunk_size: 32768.0,
-            slice_offset: 0,
-            slice_size: 0,
+            min_chunk_size: f64::NAN,
+            slice_offset: 0.0,
+            slice_size: 0.0,
             cksum_method: 0,
         }
     }
@@ -656,6 +663,11 @@ pub struct Par2Gen<C: GfCtx> {
     pub opencl_devices: Vec<OclDevOpt>,
     /// `procCpu` spec (None when OpenCL covers the whole chunk).
     pub proc_cpu: Option<CpuSpec>,
+    /// Pre-conversion f64 `procCpu.slice_offset/slice_size` - these are what
+    /// the JS layout object actually holds (NaN when a device ratio was
+    /// never resolved); the integer `proc_cpu` spec is the graceful-runtime
+    /// conversion. Retained purely so `dump()` reproduces the JS layout.
+    pub proc_cpu_raw: (f64, f64),
     /// `proc_ocl` - backend specs for the devices kept.
     pub proc_ocl: Vec<OclSpec>,
     /// `processBatchSize` after the JS rescale (used for dump parity).
@@ -1182,17 +1194,12 @@ impl<C: GfCtx> Par2Gen<C> {
                     return Err(format!("OpenCL device {} listed more than once", key));
                 }
 
-                if ocl_dev.memory_limit.is_none() {
-                    let mut ml = ((dev_info.memory_global as f64 * 0.8).floor())
-                        .max(ocl_dev.min_chunk_size)
-                        .max(8.0 * 1048576.0);
-                    ml = if sys.is_64b {
-                        ml.min(4096.0 * 1048576.0)
-                    } else {
-                        ml.min(512.0 * 1048576.0)
-                    };
-                    ocl_dev.memory_limit = Some(ml);
-                }
+                // JS auto-assigns memoryLimit only when it is literally
+                // `null` (`oclDev.memoryLimit === null`). Via the CLI the key
+                // is either absent (undefined - no auto-assign, and the
+                // ratio/memory check below errors out) or a number, so this
+                // branch is unreachable in practice and intentionally not
+                // ported.
 
                 if truthy(ocl_dev.input_batchsize as f64)
                     && (ocl_dev.input_batchsize < 0 || ocl_dev.input_batchsize > 32768)
@@ -1235,7 +1242,9 @@ impl<C: GfCtx> Par2Gen<C> {
                     return Err("Must specify ratio or memory limit for OpenCL processing".into());
                 }
 
-                if ocl_dev.min_chunk_size < 2.0 || ocl_dev.min_chunk_size % 2.0 != 0.0 {
+                // JS `oclDev.minChunkSize % 2` is a truthiness test, so a
+                // NaN (unspecified) min chunk size passes validation
+                if ocl_dev.min_chunk_size < 2.0 || truthy(ocl_dev.min_chunk_size % 2.0) {
                     return Err(
                         "OpenCL device min chunk size must be even and at least 2 bytes".into(),
                     );
@@ -1472,25 +1481,37 @@ impl<C: GfCtx> Par2Gen<C> {
             slice_offset: 0,
             slice_size: 0,
         };
-        let mut slice_offset = 0u64;
+        // JS arithmetic here is plain f64: an undefined ratio yields NaN
+        // slice sizes/offsets (the layout JS later crashes on in gf_init).
+        // Rust propagates the same NaNs through the solver layout so the dump
+        // matches, but converts to integer specs at the backend boundary,
+        // where NaN/negative become 0 - graceful CPU-only degradation instead
+        // of the JS crash.
+        let mut slice_offset = 0.0f64;
         let mut kept_devs: Vec<OclDevOpt> = Vec::new();
         for ocl_dev in o.opencl_devices.iter_mut() {
             ocl_dev.slice_offset = slice_offset;
             ocl_dev.slice_size =
-                (compat::js_math_round(ocl_dev.ratio.unwrap_or(0.0) * chunk_size / 2.0) * 2.0)
-                    as u64;
+                compat::js_math_round(ocl_dev.ratio.unwrap_or(f64::NAN) * chunk_size / 2.0) * 2.0;
             slice_offset += ocl_dev.slice_size;
             ocl_dev.cksum_method = gf_info.id;
-            if ocl_dev.slice_size > 0 {
+            // JS `slice_size > 0` - false for NaN/negative/zero
+            if ocl_dev.slice_size > 0.0 {
                 kept_devs.push(ocl_dev.clone());
             }
         }
-        proc_cpu.slice_offset = slice_offset;
+        let proc_cpu_offset_raw = slice_offset;
         // rounded device ratios can sum past chunk_size - JS goes negative
-        // and skips the CPU spec entirely
-        let proc_cpu_size = (chunk_size as u64).saturating_sub(slice_offset);
-        proc_cpu.slice_size = proc_cpu_size;
-        let proc_cpu_opt = if proc_cpu_size < 1 {
+        // and skips the CPU spec entirely (`< 1` is false for NaN, so a
+        // NaN-poisoned CPU spec survives in JS; the u64 conversion below
+        // keeps Rust on the graceful path)
+        let proc_cpu_size_raw = chunk_size - slice_offset;
+        // `as u64` maps NaN/negative to 0: a NaN-poisoned layout thus
+        // degrades to the CPU covering the whole chunk - valid complete
+        // output where JS crashes in gf_init
+        proc_cpu.slice_offset = proc_cpu_offset_raw as u64;
+        proc_cpu.slice_size = (chunk_size as u64).saturating_sub(proc_cpu.slice_offset);
+        let proc_cpu_opt = if proc_cpu_size_raw < 1.0 {
             None
         } else {
             Some(proc_cpu)
@@ -1500,8 +1521,8 @@ impl<C: GfCtx> Par2Gen<C> {
             proc_ocl.push(OclSpec {
                 platform: d.platform,
                 device: d.device,
-                slice_size: d.slice_size,
-                slice_offset: d.slice_offset,
+                slice_size: d.slice_size as u64,
+                slice_offset: d.slice_offset as u64,
                 // JS `if(spec.method) spec.method = getMethodNum(...)` -
                 // falsy method (null/''/0) stays raw; binding treats 0 as
                 // GF16OCL_AUTO
@@ -1700,6 +1721,7 @@ impl<C: GfCtx> Par2Gen<C> {
             min_memory_limit,
             opencl_devices: kept_devs,
             proc_cpu: proc_cpu_opt,
+            proc_cpu_raw: (proc_cpu_offset_raw, proc_cpu_size_raw),
             proc_ocl,
             process_batch_size,
             rec_data_size,
@@ -2346,7 +2368,7 @@ impl GenOpts {
                     input_batchsize: d.input_batchsize.unwrap_or(0),
                     target_iters: d.target_iters.unwrap_or(0),
                     target_grouping: d.target_grouping.unwrap_or(0),
-                    min_chunk_size: d.min_chunk_size.unwrap_or(32768.0),
+                    min_chunk_size: d.min_chunk_size.unwrap_or(f64::NAN),
                     ..Default::default()
                 })
                 .collect();
@@ -2364,10 +2386,25 @@ impl<C: GfCtx> Par2Gen<C> {
     /// preserve f64 formatting; strings/nulls map to JSON natively.
     pub fn dump(&self) -> serde_json::Value {
         use serde_json::json;
-        let num = |v: f64| -> serde_json::Value { fmt_num(v).into() };
+        // oracle generation serializes the JS layout with JSON.stringify,
+        // which maps NaN/Infinity to null (finite values go through fmt_num
+        // so both sides stringify identically in the comparison harness)
+        let num = |v: f64| -> serde_json::Value {
+            if v.is_finite() {
+                fmt_num(v).into()
+            } else {
+                serde_json::Value::Null
+            }
+        };
         let opt_num = |v: Option<f64>| -> serde_json::Value {
-            v.map(|x| fmt_num(x).into())
-                .unwrap_or(serde_json::Value::Null)
+            v.map(|x| {
+                if x.is_finite() {
+                    fmt_num(x).into()
+                } else {
+                    serde_json::Value::Null
+                }
+            })
+            .unwrap_or(serde_json::Value::Null)
         };
         let files: Vec<_> = self
             .recovery_files
@@ -2418,8 +2455,8 @@ impl<C: GfCtx> Par2Gen<C> {
                     "target_iters": d.target_iters,
                     "target_grouping": d.target_grouping,
                     "minChunkSize": num(d.min_chunk_size),
-                    "slice_offset": d.slice_offset,
-                    "slice_size": d.slice_size,
+                    "slice_offset": num(d.slice_offset),
+                    "slice_size": num(d.slice_size),
                     "cksum_method": s.cksum_method,
                 })
             })
@@ -2456,8 +2493,8 @@ impl<C: GfCtx> Par2Gen<C> {
                 "method": c.method,
                 "input_batchsize": c.input_batchsize,
                 "chunk_size": c.chunk_size,
-                "slice_offset": c.slice_offset,
-                "slice_size": c.slice_size,
+                "slice_offset": num(self.proc_cpu_raw.0),
+                "slice_size": num(self.proc_cpu_raw.1),
             })).unwrap_or(serde_json::Value::Null),
             "procOcl": ocl,
             "displayNames": display_names,

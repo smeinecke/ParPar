@@ -249,7 +249,9 @@ fn opts_from_json(v: &Value) -> GenOpts {
                 input_batchsize: d["input_batchsize"].as_i64().unwrap_or(0) as i32,
                 target_iters: d["target_iters"].as_i64().unwrap_or(0) as i32,
                 target_grouping: d["target_grouping"].as_i64().unwrap_or(0) as i32,
-                min_chunk_size: d["minChunkSize"].as_f64().unwrap_or(32768.0),
+                // CLI-faithful: absent minChunkSize is undefined in JS,
+                    // propagating as NaN through the distribution arithmetic
+                    min_chunk_size: d["minChunkSize"].as_f64().unwrap_or(f64::NAN),
                 ..Default::default()
             })
             .collect();

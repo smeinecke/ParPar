@@ -22,7 +22,7 @@ parpar-gf16 = { path = "../parpar-gf16" }
 parpar-ffi = { path = "../parpar-ffi", optional = true }
 parpar-ocl = { path = "../parpar-ocl" }
 parpar-hasher = { path = "../parpar-hasher" }
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
+serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtrip"] }
 
 [target.'cfg(all(target_env = "gnu", target_arch = "x86_64"))'.dev-dependencies]
 # differential tests use the reference backend as oracle regardless of the
