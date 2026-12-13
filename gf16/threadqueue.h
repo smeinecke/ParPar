@@ -388,6 +388,12 @@ public:
 		threadCreated = true;
 		thread_create(thread, thread_func, this);
 	}
+	void join() {
+		if(threadCreated) {
+			thread_join(thread);
+			threadCreated = false;
+		}
+	}
 	// item cannot be NULL
 	void send(void* item) {
 		start();

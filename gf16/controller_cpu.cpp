@@ -199,7 +199,13 @@ void PAR2ProcCPU::freeProcessingMem() {
 void PAR2ProcCPU::_deinit() {
 	for(auto& worker : thWorkers)
 		worker.end();
-	// TODO: join threads?
+	transferThread.end();
+	// threads must finish before the memory they work on is freed:
+	// end() only posts the sentinel, and freeGf() releasing the staging
+	// areas underneath a still-running worker is a use-after-free
+	for(auto& worker : thWorkers)
+		worker.join();
+	transferThread.join();
 	
 	freeGf();
 }
