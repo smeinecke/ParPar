@@ -187,6 +187,14 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 update
           apt-get download qemu-user
           dpkg-deb -x qemu-user_*.deb root
+          # nested execs need the host kernel to recognise guest ELF
+          # binaries: when the emulated test harness spawns the parpar
+          # binary, qemu-user hands the execve to the host kernel, which
+          # only knows how to run it when binfmt_misc has a registration
+          # for the guest arch. Without it every CLI-spawning test fails
+          # with "Exec format error". qemu-user-static's postinst
+          # registers all emulators with the correct flags.
+          sudo apt-get install -y qemu-user-static
       - name: aarch64 NEON/CLMul/SHA3 tests
         run: cargo test --target aarch64-unknown-linux-musl -p parpar-hasher -p parpar-gf16 -p parpar-backend -p parpar-ocl -p parpar-e2e-native
         working-directory: rust
@@ -200,18 +208,14 @@ jobs:
       # in-process pure e2e under TCG: method invariance over the NEON
       # kernels, determinism, empty/tiny inputs (CLI/par2/node tests
       # self-skip). Perf gates are off via PARPAR_PERF=0.
-      # --test-threads=1: qemu-user cannot reliably execve from a
-      # multithreaded emulated process, and every cli_* test spawns the
-      # parpar binary. Parallel execution fails with sporadic
-      # "Exec format error"; serial execution avoids the qemu race.
       - name: aarch64 parpar e2e
-        run: cargo test --target aarch64-unknown-linux-musl -p parpar --no-default-features -- --test-threads=1
+        run: cargo test --target aarch64-unknown-linux-musl -p parpar --no-default-features
         working-directory: rust
       - name: riscv64 scalar tests
         run: cargo test --target riscv64gc-unknown-linux-musl -p parpar-hasher -p parpar-gf16 -p parpar-backend -p parpar-ocl -p parpar-e2e-native
         working-directory: rust
       - name: riscv64 parpar e2e
-        run: cargo test --target riscv64gc-unknown-linux-musl -p parpar --no-default-features -- --test-threads=1
+        run: cargo test --target riscv64gc-unknown-linux-musl -p parpar --no-default-features
         working-directory: rust
 
   # AVX512/VBMI/GFNI kernel coverage under Intel SDE (-spr model emulates
