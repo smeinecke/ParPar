@@ -488,9 +488,6 @@ fn cli_too_many_recovery_slices_rejected() {
     assert_eq!(par_files, 0, "no .par2 files may be written on failure");
 }
 
-/// CLI-level error parity vs the JS CLI: identical exit codes and stderr
-/// for missing files, bad specs, unknown flags. Skips without node.
-#[test]
 /// Error precedence across validation phases (JS order: methods ->
 /// exponent conflicts -> input-file lists -> numeric spec validation ->
 /// scanning). Each pair triggers two independent errors at once; the one
@@ -914,6 +911,7 @@ fn cli_scan_dir_releases_slot_early() {
 /// libuv's uv_fs_scandir sorts entries with alphasort, so recursive scans
 /// process directory children in byte order regardless of creation order.
 /// This drives both scan ordering and scan error selection.
+#[cfg(unix)] // dangling symlinks are the scan-error fixture - unix-only
 #[test]
 fn cli_scan_readdir_sorted() {
     let _ser = CLI_TEST_MUTEX.lock().unwrap();
@@ -992,6 +990,9 @@ fn cli_method_validation_precedes_input_scan() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// CLI-level error parity vs the JS CLI: identical exit codes and stderr
+/// for missing files, bad specs, unknown flags. Skips without node.
+#[test]
 fn cli_error_parity() {
     if js_cli().is_none() {
         eprintln!("no JS CLI - skipping CLI error parity");
