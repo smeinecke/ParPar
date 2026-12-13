@@ -152,6 +152,174 @@ fn resolve_tile_len(kernel: &dyn GfKernel, chunk_size: u32, len: usize) -> usize
     t.max(block).min(len.max(1)).div_ceil(block) * block
 }
 
+
+/// Persistent compute crew: flush_batch parallelises across scoped worker
+/// threads. Spawning those threads per flush costs ~15us each on the
+/// critical path (pthread create + join), which adds up to a measurable
+/// share of total wall time over hundreds of small flushes. The crew
+/// instead spawns once per proc worker and executes every flush through a
+/// generation-tagged job handoff.
+///
+/// Safety invariants for the type-erased job payload:
+/// - jobs are strictly serial: flush_batch publishes a job and blocks on
+///   completion before returning, so at most one generation is in flight
+/// - the payload closure and everything it captures lives on the
+///   publisher's stack frame, which cannot be torn down while any crew
+///   thread is still executing (the completion barrier counts every crew
+///   thread, including ones with no work this round)
+/// - crew threads copy the payload addresses out of the mutex before
+///   executing and never retain them across generations
+struct CrewShared {
+    job: std::sync::Mutex<CrewJob>,
+    job_cv: std::sync::Condvar,
+    done: std::sync::Mutex<bool>,
+    done_cv: std::sync::Condvar,
+    remaining: AtomicUsize,
+    ncrew: usize,
+    /// panic payload captured from a crew thread: without it the dead
+    /// thread never decrements `remaining` and the dispatcher would wait
+    /// forever - a panic in multiply must surface as a worker failure,
+    /// not a hang (the old per-flush scope propagated it at join)
+    panic: std::sync::Mutex<Option<Box<dyn std::any::Any + Send>>>,
+}
+
+struct CrewJob {
+    gen: u64,
+    shutdown: bool,
+    fnptr: usize,
+    ctx: usize,
+}
+
+struct Crew {
+    shared: std::sync::Arc<CrewShared>,
+}
+
+impl Crew {
+    /// Spawn `ncrew` scoped crew threads. Each waits for job generations
+    /// and executes them with its own thread index.
+    fn spawn<'scope, 'env>(
+        scope: &'scope std::thread::Scope<'scope, 'env>,
+        ncrew: usize,
+    ) -> Self {
+        let shared = std::sync::Arc::new(CrewShared {
+            job: std::sync::Mutex::new(CrewJob {
+                gen: 0,
+                shutdown: false,
+                fnptr: 0,
+                ctx: 0,
+            }),
+            job_cv: std::sync::Condvar::new(),
+            done: std::sync::Mutex::new(false),
+            done_cv: std::sync::Condvar::new(),
+            remaining: AtomicUsize::new(0),
+            ncrew,
+            panic: std::sync::Mutex::new(None),
+        });
+        for tid in 0..ncrew {
+            let sh = shared.clone();
+            scope.spawn(move || {
+                // the multiply is elastic background work: workers get a
+                // small nice penalty so they yield proportionally to the
+                // pipeline's serial feed (reader/hasher/consumer) under
+                // contention. Matches the reference, which does nice(1);
+                // a large penalty starves the compute outright once the
+                // parallel input feed can occupy every core, and
+                // SCHED_IDLE is worse still: it also defers to unrelated
+                // host load.
+                #[cfg(unix)]
+                unsafe {
+                    libc::setpriority(libc::PRIO_PROCESS, 0, 1);
+                }
+                let mut seen = 0u64;
+                loop {
+                    let (fp, ctx) = {
+                        let mut job = sh.job.lock().unwrap();
+                        loop {
+                            if job.shutdown {
+                                return;
+                            }
+                            if job.gen > seen && job.ctx != 0 {
+                                break;
+                            }
+                            job = sh.job_cv.wait(job).unwrap();
+                        }
+                        seen = job.gen;
+                        (job.fnptr, job.ctx)
+                    };
+                    let f: fn(usize, usize) = unsafe { std::mem::transmute(fp) };
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        f(ctx, tid);
+                    }));
+                    let panicked = result.is_err();
+                    if let Err(payload) = result {
+                        *sh.panic.lock().unwrap() = Some(payload);
+                    }
+                    if sh.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        let mut d = sh.done.lock().unwrap();
+                        *d = true;
+                        sh.done_cv.notify_all();
+                    }
+                    if panicked {
+                        return;
+                    }
+                }
+            });
+        }
+        Crew { shared }
+    }
+
+    /// Run `f(tid)` on every crew thread and block until all finish.
+    /// Threads whose tid is out of range for the current flush simply run
+    /// an empty partition - the closure decides.
+    fn dispatch<F: Fn(usize) + Sync>(&self, f: &F) {
+        unsafe fn shim<F: Fn(usize) + Sync>(ctx: usize, tid: usize) {
+            (*(ctx as *const F))(tid)
+        }
+
+        // reset the completion flag before publishing; no crew thread can
+        // still be executing the previous generation because the previous
+        // dispatch only returned after remaining hit zero
+        *self.shared.done.lock().unwrap() = false;
+        self.shared
+            .remaining
+            .store(self.shared.ncrew, Ordering::Release);
+        {
+            let mut job = self.shared.job.lock().unwrap();
+            job.gen += 1;
+            job.fnptr = shim::<F> as usize;
+            job.ctx = f as *const F as usize;
+        }
+        self.shared.job_cv.notify_all();
+        let mut d = self.shared.done.lock().unwrap();
+        while !*d {
+            d = self.shared.done_cv.wait(d).unwrap();
+        }
+        drop(d);
+        if let Some(payload) = self.shared.panic.lock().unwrap().take() {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    fn ncrew(&self) -> usize {
+        self.shared.ncrew
+    }
+
+    fn shutdown(&self) {
+        let mut job = self.shared.job.lock().unwrap();
+        job.shutdown = true;
+        drop(job);
+        self.shared.job_cv.notify_all();
+    }
+}
+
+struct ShareCell<T>(std::cell::UnsafeCell<T>);
+unsafe impl<T> Sync for ShareCell<T> {}
+impl<T> ShareCell<T> {
+    fn new(v: T) -> Self {
+        ShareCell(std::cell::UnsafeCell::new(v))
+    }
+}
+
 impl Worker {
     fn aligned_size(&self, kernel: &dyn GfKernel) -> usize {
         packed_len(kernel, self.current_slice_size as usize)
@@ -260,6 +428,7 @@ impl Worker {
 
     fn flush_batch(
         &mut self,
+        crew: &Crew,
         kernel: &Arc<dyn GfKernel>,
         shared: &Shared,
         emit: &dyn Fn(ProcEvent),
@@ -269,6 +438,7 @@ impl Worker {
             return;
         }
         self.stat_batches += 1;
+        let _ft = std::time::Instant::now();
         let len = self.aligned_size(&**kernel);
         let mut staged = std::mem::take(&mut self.batch);
         // zero-length slice region: nothing to multiply - release staging
@@ -544,33 +714,47 @@ impl Worker {
                 }
             }
         };
+        let _workt = std::time::Instant::now();
         if nthreads > 1 && ntasks > 1 {
+            // persistent crew dispatch: groups are pre-partitioned exactly
+            // like the old per-flush scope spawns, then moved out by the
+            // crew thread that owns the index - disjoint by construction,
+            // which is what makes the type-erased sharing sound
             let mut it = tasks.into_iter();
-            let work = &work;
-            std::thread::scope(|sc| {
-                for t in 0..nthreads {
-                    let lo = t * ntasks / nthreads;
-                    let hi = (t + 1) * ntasks / nthreads;
-                    let group: Vec<_> = it.by_ref().take(hi - lo).collect();
-                    if group.is_empty() {
-                        continue;
-                    }
-                    sc.spawn(move || {
-                        // the multiply is elastic background work: workers
-                        // run nice(19) so they yield proportionally to the
-                        // pipeline's serial feed (reader/hasher/consumer)
-                        // under contention. SCHED_IDLE was tried and is
-                        // worse: it also defers to unrelated host load.
-                        #[cfg(unix)]
-                        unsafe {
-                            libc::setpriority(libc::PRIO_PROCESS, 0, 19);
-                        }
-                        work(group)
-                    });
+            let mut groups: Vec<Option<Vec<(usize, usize, usize, &mut [u8])>>> =
+                Vec::with_capacity(crew.ncrew());
+            for t in 0..nthreads {
+                let lo = t * ntasks / nthreads;
+                let hi = (t + 1) * ntasks / nthreads;
+                let group: Vec<_> = it.by_ref().take(hi - lo).collect();
+                groups.push(if group.is_empty() { None } else { Some(group) });
+            }
+            while groups.len() < crew.ncrew() {
+                groups.push(None);
+            }
+            let shared_groups = ShareCell::new(groups);
+            let sg = &shared_groups;
+            let work_ref = &work;
+            crew.dispatch(&move |tid: usize| {
+                let group = unsafe { &mut *sg.0.get() }[tid].take();
+                if let Some(group) = group {
+                    work_ref(group);
                 }
             });
         } else {
             work(tasks);
+        }
+        if std::env::var_os("PARPAR_PERF").is_some() {
+            eprintln!(
+                "[perf] flush nouts={} ninputs={} ntasks={} thr={} tail={}: work={:.3}s prep={:.3}s",
+                nouts,
+                ninputs,
+                ntasks,
+                nthreads,
+                tail,
+                _workt.elapsed().as_secs_f64(),
+                _ft.elapsed().as_secs_f64() - _workt.elapsed().as_secs_f64()
+            );
         }
         if !self.processing_add {
             self.processing_add = true;
@@ -737,18 +921,26 @@ impl NativeGfProc {
                     .or_default()
                     .push_back(ev);
             };
+            std::thread::scope(|sc| {
+            // persistent compute crew: threads spawn once per proc worker
+            // and execute every flush through the generation handoff,
+            // instead of paying pthread create+join per flush
+            let ncrew = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1);
+            let crew = Crew::spawn(sc, ncrew);
             while let Ok(cmd) = rx.recv() {
                 match cmd {
                     Cmd::Input(si) => {
                         w.maybe_discard();
                         w.batch.push(si);
                         if w.batch.len() >= w.effective_batch(&*w_kernel) {
-                            w.flush_batch(&w_kernel, &w_shared, &emit, false);
+                            w.flush_batch(&crew, &w_kernel, &w_shared, &emit, false);
                         }
                     }
                     Cmd::End { token } => {
                         w.maybe_discard();
-                        w.flush_batch(&w_kernel, &w_shared, &emit, true);
+                        w.flush_batch(&crew, &w_kernel, &w_shared, &emit, true);
                         w.finalize_cksums(&*w_kernel);
                         emit(ProcEvent::Ended { token });
                         w.needs_discard = true;
@@ -833,6 +1025,8 @@ impl NativeGfProc {
                     Cmd::Close => break,
                 }
             }
+            crew.shutdown();
+            });
         });
 
         Ok(NativeGfProc {
@@ -1006,7 +1200,7 @@ impl GfProc for NativeGfProc {
         if !self.shared.exponents_set.load(Ordering::Acquire) {
             return Err(BackendError::new("Recovery slices not set"));
         }
-        if buf.len > buf.data.len() {
+        if buf.len > buf.storage_len() {
             return Err(BackendError::new("Input buffer length exceeds data"));
         }
         if buf.len as u64 > self.shared.current_slice_size.load(Ordering::Relaxed) {
@@ -1057,7 +1251,7 @@ impl GfProc for NativeGfProc {
         } else {
             packed.truncate(plen);
         }
-        self.kernel.prepare(&mut packed, &buf.data[..buf.len]);
+        self.kernel.prepare(&mut packed, buf.as_bytes());
         // the raw input is packed now - the storage isn't needed by the
         // worker; return it to the origin pool (e.g. reader buffers) here
         // instead of at InputDone so the pool can't starve on the way
@@ -1283,11 +1477,7 @@ mod tests {
         // manually - SliceBuf::new debug_asserts against it)
         assert!(p
             .add_input(
-                SliceBuf {
-                    data: vec![1u8; 32].into_boxed_slice(),
-                    len: 64,
-                    reclaim: None
-                },
+                SliceBuf::new_unchecked(vec![1u8; 32].into_boxed_slice(), 64),
                 0,
                 2
             )
