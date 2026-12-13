@@ -757,6 +757,7 @@ fn cli_scan_error_selection_matches_js() {
 /// console.error renders them `Error: <message>` (the message itself being
 /// `Command failed: <cmd>\n<untrimmed stderr>`) where string errors print
 /// raw. The shell must be spawned as /bin/sh so its own error prefix matches.
+#[cfg(unix)] // asserts /bin/sh-specific error text; Windows uses cmd.exe
 #[test]
 fn cli_proc_list_error_format() {
     let _ser = CLI_TEST_MUTEX.lock().unwrap();

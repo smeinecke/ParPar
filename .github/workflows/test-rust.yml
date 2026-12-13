@@ -200,14 +200,18 @@ jobs:
       # in-process pure e2e under TCG: method invariance over the NEON
       # kernels, determinism, empty/tiny inputs (CLI/par2/node tests
       # self-skip). Perf gates are off via PARPAR_PERF=0.
+      # --test-threads=1: qemu-user cannot reliably execve from a
+      # multithreaded emulated process, and every cli_* test spawns the
+      # parpar binary. Parallel execution fails with sporadic
+      # "Exec format error"; serial execution avoids the qemu race.
       - name: aarch64 parpar e2e
-        run: cargo test --target aarch64-unknown-linux-musl -p parpar --no-default-features
+        run: cargo test --target aarch64-unknown-linux-musl -p parpar --no-default-features -- --test-threads=1
         working-directory: rust
       - name: riscv64 scalar tests
         run: cargo test --target riscv64gc-unknown-linux-musl -p parpar-hasher -p parpar-gf16 -p parpar-backend -p parpar-ocl -p parpar-e2e-native
         working-directory: rust
       - name: riscv64 parpar e2e
-        run: cargo test --target riscv64gc-unknown-linux-musl -p parpar --no-default-features
+        run: cargo test --target riscv64gc-unknown-linux-musl -p parpar --no-default-features -- --test-threads=1
         working-directory: rust
 
   # AVX512/VBMI/GFNI kernel coverage under Intel SDE (-spr model emulates
