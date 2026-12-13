@@ -508,7 +508,8 @@ impl Worker {
         // task group writes a contiguous dst span (C++ memProcessing
         // layout) instead of jumping between per-output regions
         let nrounds = len.div_ceil(tile_len.max(1));
-        let mut tasks: Vec<(usize, usize, usize, &mut [u8])> = Vec::with_capacity(nrounds * nouts);
+        let mut tasks: Vec<Option<(usize, usize, usize, &mut [u8])>> =
+            Vec::with_capacity(nrounds * nouts);
         // packpf bound: prefetch targets must stay inside the flat buffer
         // (captured before the mutable chunks_mut borrow below)
         let flat_end =
@@ -523,7 +524,7 @@ impl Worker {
                 let toff = t * tile_len;
                 let tl = (len - toff).min(tile_len);
                 for (o, dst) in ch.by_ref().enumerate() {
-                    tasks.push((toff, tl, o, &mut dst[..tl]));
+                    tasks.push(Some((toff, tl, o, &mut dst[..tl])));
                 }
             }
         }
@@ -716,33 +717,31 @@ impl Worker {
         };
         let _workt = std::time::Instant::now();
         if nthreads > 1 && ntasks > 1 {
-            // persistent crew dispatch: groups are pre-partitioned exactly
-            // like the old per-flush scope spawns, then moved out by the
-            // crew thread that owns the index - disjoint by construction,
-            // which is what makes the type-erased sharing sound
-            let mut it = tasks.into_iter();
-            let mut groups: Vec<Option<Vec<(usize, usize, usize, &mut [u8])>>> =
-                Vec::with_capacity(crew.ncrew());
-            for t in 0..nthreads {
-                let lo = t * ntasks / nthreads;
-                let hi = (t + 1) * ntasks / nthreads;
-                let group: Vec<_> = it.by_ref().take(hi - lo).collect();
-                groups.push(if group.is_empty() { None } else { Some(group) });
-            }
-            while groups.len() < crew.ncrew() {
-                groups.push(None);
-            }
-            let shared_groups = ShareCell::new(groups);
-            let sg = &shared_groups;
+            // atomic work-stealing over the persistent crew: multiply
+            // tiles are uniform-size, so a shared cursor rebalances when
+            // feed/write threads preempt some workers - the static
+            // partition could not recover finish-time variance and every
+            // flush paid its slowest thread. fetch_add hands each index
+            // to exactly one thread, so the per-task &mut dst slices
+            // never alias; uncontended acquisition order stays mostly
+            // contiguous per thread, preserving dst-span locality
+            let cursor = AtomicUsize::new(0);
+            let cur = &cursor;
+            let shared_tasks = ShareCell::new(tasks);
+            let st = &shared_tasks;
             let work_ref = &work;
-            crew.dispatch(&move |tid: usize| {
-                let group = unsafe { &mut *sg.0.get() }[tid].take();
-                if let Some(group) = group {
-                    work_ref(group);
+            crew.dispatch(&move |_tid: usize| {
+                loop {
+                    let i = cur.fetch_add(1, Ordering::Relaxed);
+                    if i >= ntasks {
+                        break;
+                    }
+                    let task = unsafe { &mut *st.0.get() }[i].take().unwrap();
+                    work_ref(vec![task]);
                 }
             });
         } else {
-            work(tasks);
+            work(tasks.into_iter().map(|t| t.unwrap()).collect());
         }
         if std::env::var_os("PARPAR_PERF").is_some() {
             eprintln!(
