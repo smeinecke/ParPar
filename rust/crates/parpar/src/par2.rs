@@ -1126,13 +1126,13 @@ impl<C: GfCtx> RecoveryGen<C> {
     /// `bufferedProcess(dataSlice, sliceNum, len, cb)` - synchronous
     /// equivalent; blocks (backpressure) only when staging is full.
     fn buffered_process(&mut self, slice_num: i64, mut buf: SliceBuf, len: usize) -> Result<()> {
-        if len == 0 || buf.data.is_empty() {
+        if len == 0 || buf.storage_len() == 0 {
             return Ok(());
         }
         // bufferSlice.call(dataSlice, 0, len) clamps to the view length -
         // buf.len is the caller's declared byte count; the storage may be
         // a larger pooled buffer with stale bytes past len
-        buf.len = len.min(buf.len).min(buf.data.len());
+        buf.len = len.min(buf.len).min(buf.storage_len());
         if !self.progress_set {
             if let Some(g) = self.gf.as_mut() {
                 g.set_progress(true)?;

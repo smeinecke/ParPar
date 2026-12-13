@@ -440,7 +440,9 @@ impl GfProc for FfiGfProc {
         let mut eb = ErrBuf::new();
         let key = (self.proc_id(), token);
         // park the buffer before the call so the C++ borrow is always owned
-        let ptr = buf.data.as_ptr() as *const c_void;
+        // (as_bytes: zero-copy shared views carry their bytes in the backing,
+        // not in `data`)
+        let ptr = buf.as_bytes().as_ptr() as *const c_void;
         let len = buf.len;
         self.inner.pending.lock().unwrap().insert(key, buf);
         let rc = unsafe {
@@ -476,11 +478,11 @@ impl GfProc for FfiGfProc {
         }
     }
 
-    fn get_output(&mut self, output_index: i32, out: SliceBuf, token: u64) -> Result<()> {
+    fn get_output(&mut self, output_index: i32, mut out: SliceBuf, token: u64) -> Result<()> {
         let mut eb = ErrBuf::new();
         let key = (self.proc_id(), token);
-        let ptr = out.data.as_ptr() as *mut c_void;
-        let cap = out.data.len();
+        let ptr = out.as_bytes_mut().as_mut_ptr() as *mut c_void;
+        let cap = out.storage_len();
         self.inner.pending.lock().unwrap().insert(key, out);
         let rc = unsafe {
             sys::pps_gfp_get_output(

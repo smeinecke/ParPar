@@ -41,6 +41,44 @@ impl BackendError {
     }
 }
 
+/// Shared backing for zero-copy slice views: several SliceBufs can point
+/// at disjoint windows of one allocation (a multi-slice read buffer). The
+/// Arc refcount tracks live views; when the last view drops the storage is
+/// handed to the reclaim callback instead of the allocator - the same
+/// contract as SliceBuf::reclaim, amortised across all viewers.
+/// The bytes are immutable for the backing's lifetime, so window reads are
+/// sound for as long as a viewer holds its Arc.
+pub struct SharedVec {
+    vec: Vec<u8>,
+    reclaim: std::sync::Mutex<Option<Box<dyn FnOnce(Vec<u8>) + Send>>>,
+}
+
+impl SharedVec {
+    pub fn new(vec: Vec<u8>, reclaim: impl FnOnce(Vec<u8>) + Send + 'static) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(SharedVec {
+            vec,
+            reclaim: std::sync::Mutex::new(Some(Box::new(reclaim))),
+        })
+    }
+    pub fn len(&self) -> usize {
+        self.vec.len()
+    }
+    pub fn window(&self, off: usize, len: usize) -> &[u8] {
+        &self.vec[off..off + len]
+    }
+}
+
+impl Drop for SharedVec {
+    fn drop(&mut self) {
+        let v = std::mem::take(&mut self.vec);
+        if v.capacity() > 0 {
+            if let Some(r) = self.reclaim.lock().unwrap().take() {
+                r(v);
+            }
+        }
+    }
+}
+
 /// Buffer type moved into and out of the backend.
 /// `len` tracks the meaningful bytes; the allocation may be larger.
 pub struct SliceBuf {
@@ -50,6 +88,9 @@ pub struct SliceBuf {
     /// origin buffer pool (e.g. the reader's) reclaim it instead of freeing
     #[doc(hidden)]
     pub reclaim: Option<Box<dyn FnOnce(Vec<u8>) + Send>>,
+    /// zero-copy view: (backing, byte offset) - `data` is empty in this
+    /// mode and as_bytes() reads the backing window [offset, offset+len)
+    shared: Option<(std::sync::Arc<SharedVec>, usize)>,
 }
 
 impl SliceBuf {
@@ -61,6 +102,7 @@ impl SliceBuf {
             data,
             len,
             reclaim: None,
+            shared: None,
         }
     }
     /// Attach a reclaim callback; when this SliceBuf drops the storage Vec
@@ -68,6 +110,18 @@ impl SliceBuf {
     pub fn with_reclaim(mut self, f: impl FnOnce(Vec<u8>) + Send + 'static) -> Self {
         self.reclaim = Some(Box::new(f));
         self
+    }
+    /// Zero-copy view into shared backing: the SliceBuf exposes
+    /// backing bytes [offset, offset+len) without copying. Drops of the
+    /// last viewer return the backing storage to its pool.
+    pub fn shared_view(backing: &std::sync::Arc<SharedVec>, offset: usize, len: usize) -> Self {
+        assert!(offset + len <= backing.len(), "shared view out of range");
+        SliceBuf {
+            data: Vec::new().into_boxed_slice(),
+            len,
+            reclaim: None,
+            shared: Some((backing.clone(), offset)),
+        }
     }
     /// Hand the storage Vec to the reclaim callback immediately (if set),
     /// leaving an empty buffer behind for bookkeeping. Called once the
@@ -77,18 +131,50 @@ impl SliceBuf {
         if let Some(r) = self.reclaim.take() {
             r(std::mem::take(&mut self.data).into_vec());
         }
+        // shared view: dropping our Arc early lets the backing recycle
+        // as soon as the last consumer is done with it
+        self.shared = None;
     }
     /// Consume into the storage Vec, discarding any reclaim callback.
     pub fn into_vec(mut self) -> Vec<u8> {
+        if let Some((backing, off)) = self.shared.take() {
+            let v = backing.vec[off..off + self.len].to_vec();
+            drop(self.reclaim.take());
+            return v;
+        }
         let data = std::mem::take(&mut self.data).into_vec();
         drop(self.reclaim.take());
         std::mem::forget(self);
         data
     }
+    /// Length of the readable storage backing this buffer without
+    /// panicking - for validation of overlong `len` claims, which
+    /// as_bytes() would reject by slice-index panic instead
+    pub fn storage_len(&self) -> usize {
+        match &self.shared {
+            Some((backing, off)) => backing.len().saturating_sub(*off),
+            None => self.data.len(),
+        }
+    }
+    /// Construct without the len<=allocation invariant - exists only so
+    /// downstream validation logic can be exercised in tests
+    #[doc(hidden)]
+    pub fn new_unchecked(data: Box<[u8]>, len: usize) -> Self {
+        SliceBuf {
+            data,
+            len,
+            reclaim: None,
+            shared: None,
+        }
+    }
     pub fn as_bytes(&self) -> &[u8] {
+        if let Some((backing, off)) = &self.shared {
+            return &backing.vec[*off..*off + self.len];
+        }
         &self.data[..self.len]
     }
     pub fn as_bytes_mut(&mut self) -> &mut [u8] {
+        assert!(self.shared.is_none(), "shared views are immutable");
         &mut self.data[..self.len]
     }
 }
@@ -107,6 +193,8 @@ impl Drop for SliceBuf {
         if let Some(r) = self.reclaim.take() {
             r(std::mem::take(&mut self.data).into_vec());
         }
+        // shared views: Arc drop cascades; the backing's own Drop fires
+        // the pool reclaim once the final viewer lets go
     }
 }
 
@@ -479,5 +567,70 @@ impl GfProc for Box<dyn GfProc> {
     }
     fn close(&mut self) -> Result<()> {
         (**self).close()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    #[test]
+    fn shared_views_expose_backing_windows() {
+        let backing = SharedVec::new(vec![1u8, 2, 3, 4, 5, 6], |_v| {});
+        let a = SliceBuf::shared_view(&backing, 0, 3);
+        let b = SliceBuf::shared_view(&backing, 3, 3);
+        assert_eq!(a.as_bytes(), &[1, 2, 3]);
+        assert_eq!(b.as_bytes(), &[4, 5, 6]);
+        assert_eq!(a.len, 3);
+    }
+
+    #[test]
+    fn shared_backing_reclaims_only_after_last_view_drops() {
+        let (tx, rx) = channel();
+        let backing = SharedVec::new(vec![0u8; 8], move |v| {
+            tx.send(v.len()).unwrap();
+        });
+        let a = SliceBuf::shared_view(&backing, 0, 4);
+        let b = SliceBuf::shared_view(&backing, 4, 4);
+        drop(backing); // the creator's handle going away must not reclaim
+        assert!(rx.try_recv().is_err());
+        drop(a);
+        assert!(rx.try_recv().is_err());
+        drop(b);
+        assert_eq!(rx.try_recv().unwrap(), 8);
+    }
+
+    #[test]
+    fn release_storage_drops_view_early_without_corrupting_others() {
+        let (tx, rx) = channel();
+        let backing = SharedVec::new(vec![9u8; 4], move |v| {
+            tx.send(v.len()).unwrap();
+        });
+        let mut a = SliceBuf::shared_view(&backing, 0, 2);
+        let b = SliceBuf::shared_view(&backing, 2, 2);
+        drop(backing);
+        a.release_storage();
+        assert!(rx.try_recv().is_err());
+        // the surviving view still reads correct bytes
+        assert_eq!(b.as_bytes(), &[9, 9]);
+        drop(b);
+        assert_eq!(rx.try_recv().unwrap(), 4);
+    }
+
+    #[test]
+    fn into_vec_copies_out_of_shared_view() {
+        let backing = SharedVec::new(vec![5u8, 6, 7, 8], |_v| {});
+        let v = SliceBuf::shared_view(&backing, 1, 2).into_vec();
+        assert_eq!(v, vec![6, 7]);
+    }
+
+    #[test]
+    fn shared_view_rejects_out_of_range() {
+        let backing = SharedVec::new(vec![0u8; 4], |_v| {});
+        let r = std::panic::catch_unwind(|| {
+            let _ = SliceBuf::shared_view(&backing, 2, 3);
+        });
+        assert!(r.is_err());
     }
 }

@@ -812,6 +812,17 @@ impl<'a, C: GfCtx + Clone> GenDriver<'a, C> {
                             data.release();
                             return;
                         }
+                        // zero-copy multi-slice handoff: the whole read
+                        // buffer moves into a SharedVec once; every slice
+                        // is a view into it. The backend consumes the bytes
+                        // synchronously during add_input, and the backing
+                        // returns to the reader pool when the last view is
+                        // done - no per-slice memcpy (JS Buffer.subarray
+                        // semantics)
+                        let backing = parpar_backend::SharedVec::new(
+                            std::mem::take(&mut data.buffer),
+                            data.buf_reclaimer(),
+                        );
                         for i in 0..num_slices {
                             cb_progress(
                                 Progress::ProcessingSlice(fidx, slice_pos + i),
@@ -819,10 +830,8 @@ impl<'a, C: GfCtx + Clone> GenDriver<'a, C> {
                             let bp = (i * slice_size) as usize;
                             let end =
                                 (bp + slice_size as usize).min(data.len);
-                            let slice = data.buffer[bp..end].to_vec();
-                            let len = slice.len();
-                            let buf =
-                                SliceBuf::new(slice.into_boxed_slice(), len);
+                            let len = end - bp;
+                            let buf = SliceBuf::shared_view(&backing, bp, len);
                             let f = &mut self.gen.par2.files[fidx];
                             let gen = &mut self.gen.par2.gen;
                             if let Err(e) = f.process_data(gen, buf) {
