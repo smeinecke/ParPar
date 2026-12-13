@@ -484,16 +484,16 @@ impl Worker {
 
         let nthreads = (shared.num_threads.load(Ordering::Relaxed) as usize).clamp(1, 32);
         let nouts = self.exponents.len();
-        // scale the fan-out to the demand: each worker sustains ~8GB/s of
-        // muladd while the input feed supplies ~1GB/s per output column,
-        // so ceil(nouts/8) threads keep pace - spawning the full hardware
-        // count only oversubscribes cores against the serial feed thread
-        // (reader/hasher). The tail flush runs once the feed is done and
-        // gets everything.
+        // scale the fan-out to the demand: low-redundancy feed-bound
+        // passes must not oversubscribe cores against the feed threads,
+        // while high-redundancy passes keep every core busy multiplying -
+        // nouts/8+1 capped nouts=100 at 13 threads and left measurable
+        // wall time on the table, nouts/6+1 interpolates the measured ends.
+        // The tail flush runs once the feed is done and gets everything.
         let nthreads = if tail {
             nthreads
         } else {
-            nthreads.min((nouts / 8 + 1).max(1))
+            nthreads.min((nouts / 6 + 1).max(1))
         };
         // tile_len comes from the layout built by rebuild_outputs so the
         // flat index (round*nouts + out)*tile stays consistent
