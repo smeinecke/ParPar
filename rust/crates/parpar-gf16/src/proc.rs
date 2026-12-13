@@ -730,7 +730,10 @@ impl Worker {
             let shared_tasks = ShareCell::new(tasks);
             let st = &shared_tasks;
             let work_ref = &work;
-            crew.dispatch(&move |_tid: usize| {
+            crew.dispatch(&move |tid: usize| {
+                if tid >= nthreads {
+                    return;
+                }
                 loop {
                     let i = cur.fetch_add(1, Ordering::Relaxed);
                     if i >= ntasks {
@@ -928,6 +931,19 @@ impl NativeGfProc {
                 .map(|n| n.get())
                 .unwrap_or(1);
             let crew = Crew::spawn(sc, ncrew);
+            // shut the crew down on every exit path, including unwinds:
+            // thread::scope joins its spawned threads before propagating
+            // a panic, and the crew threads park on the job condvar - if
+            // shutdown were skipped (e.g. flush_batch rethrows a multiply
+            // panic) the join would deadlock and a compute failure would
+            // hang the pipeline instead of surfacing as a worker failure
+            struct CrewShutdown<'a>(&'a Crew);
+            impl Drop for CrewShutdown<'_> {
+                fn drop(&mut self) {
+                    self.0.shutdown();
+                }
+            }
+            let _crew_guard = CrewShutdown(&crew);
             while let Ok(cmd) = rx.recv() {
                 match cmd {
                     Cmd::Input(si) => {
@@ -1024,7 +1040,6 @@ impl NativeGfProc {
                     Cmd::Close => break,
                 }
             }
-            crew.shutdown();
             });
         });
 
