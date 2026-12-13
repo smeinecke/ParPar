@@ -193,8 +193,11 @@ jobs:
           # only knows how to run it when binfmt_misc has a registration
           # for the guest arch. Without it every CLI-spawning test fails
           # with "Exec format error". qemu-user-static's postinst
-          # registers all emulators with the correct flags.
-          sudo apt-get install -y qemu-user-static
+          # registers all emulators with the correct flags. The
+          # static/registration package was renamed across releases:
+          # qemu-user-binfmt on ubuntu 26.04+, qemu-user-static before.
+          sudo apt-get install -y qemu-user-binfmt || sudo apt-get install -y qemu-user-static
+          cat /proc/sys/fs/binfmt_misc/qemu-aarch64 /proc/sys/fs/binfmt_misc/qemu-riscv64
       - name: aarch64 NEON/CLMul/SHA3 tests
         run: cargo test --target aarch64-unknown-linux-musl -p parpar-hasher -p parpar-gf16 -p parpar-backend -p parpar-ocl -p parpar-e2e-native
         working-directory: rust
