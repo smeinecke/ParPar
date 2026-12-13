@@ -1,6 +1,14 @@
 ParPar
 ======
 
+> **This repository is archived.** The project continues as a pure Rust
+> implementation at **[smeinecke/parpar-rs](https://github.com/smeinecke/parpar-rs)**,
+> which is a drop-in replacement for the Node.js CLI with byte-identical
+> output and parity-or-faster performance. The JavaScript implementation
+> here is no longer maintained; releases up to v0.6.0 (including the
+> pure-Rust binaries) remain available on the releases page.
+
+
 ParPar is a high performance, multi-threaded [PAR2](https://en.wikipedia.org/wiki/Parchive) creation-only tool, which can be operated as a command-line application or via a node.js API. ParPar does not verify or repair files, only creates redundancy. ParPar is a completely new, from ground-up, implementation, which does not use components from existing PAR2 implementations.
 
 Related projects:
