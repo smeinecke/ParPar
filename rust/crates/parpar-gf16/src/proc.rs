@@ -286,7 +286,7 @@ impl Crew {
         {
             let mut job = self.shared.job.lock().unwrap();
             job.gen += 1;
-            job.fnptr = shim::<F> as usize;
+            job.fnptr = shim::<F> as *const () as usize;
             job.ctx = f as *const F as usize;
         }
         self.shared.job_cv.notify_all();
@@ -298,10 +298,6 @@ impl Crew {
         if let Some(payload) = self.shared.panic.lock().unwrap().take() {
             std::panic::resume_unwind(payload);
         }
-    }
-
-    fn ncrew(&self) -> usize {
-        self.shared.ncrew
     }
 
     fn shutdown(&self) {
