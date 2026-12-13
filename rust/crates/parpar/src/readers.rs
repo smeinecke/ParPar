@@ -727,10 +727,25 @@ impl FileSeqReader {
         let (tx2, rx2) = std::sync::mpsc::sync_channel::<JsResult<FileReaderData>>(chan_bound);
         let mut first_err: Option<String> = None;
         let mode = self.lane_mode;
+        // parallel lane workers: every file's MD5 chain is serial, but
+        // independent files chain independently - the C++/JS pipeline
+        // overlaps them on the libuv pool. Route all chunks of one open
+        // file to the same worker (FIFO per chain), tag each chunk with
+        // its emission sequence number and reorder afterwards, so the
+        // consumer observes the exact single-threaded order.
+        let lane_workers = if matches!(mode, LaneMode::Off) {
+            1
+        } else {
+            self.lane_worker_count()
+        };
         std::thread::scope(|s| {
             let me: &Self = self;
             let producer = s.spawn(move || me.produce(throttle, tx));
-            let hasher = s.spawn(move || me.hash_lane(mode, rx, tx2));
+            let hasher = if lane_workers <= 1 {
+                s.spawn(move || me.hash_lane(mode, rx, tx2))
+            } else {
+                s.spawn(move || me.hash_lane_parallel(mode, lane_workers, rx, tx2))
+            };
             for item in rx2 {
                 let is_err = item.is_err();
                 if let Err(e) = &item {
@@ -947,6 +962,137 @@ impl FileSeqReader {
                 let mut st = self.inner.state.lock().unwrap();
                 st.open_files.remove(file_idx);
             }
+        }
+    }
+
+    /// Worker count for parallel lane hashing: the serial chains are
+    /// latency-bound at ~1GB/s each, so a handful of workers saturates
+    /// memory bandwidth long before core count matters.
+    fn lane_worker_count(&self) -> usize {
+        if let Ok(v) = std::env::var("PARPAR_LANE_WORKERS") {
+            if let Ok(n) = v.parse::<usize>() {
+                return n.max(1);
+            }
+        }
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        (cores / 2).clamp(2, 8)
+    }
+
+    /// Parallel lane hashing stage: a router tags every chunk with a
+    /// sequence number and hands it to the worker owning the chunk's
+    /// open-file slot; workers run the per-chain lane logic concurrently;
+    /// a reorder stage restores emission order for the consumer.
+    fn hash_lane_parallel(
+        &self,
+        mode: LaneMode,
+        workers: usize,
+        rx: std::sync::mpsc::Receiver<JsResult<FileReaderData>>,
+        tx: std::sync::mpsc::SyncSender<JsResult<FileReaderData>>,
+    ) {
+        use std::sync::mpsc::sync_channel;
+        type Item = JsResult<FileReaderData>;
+        type Tagged = (u64, Item);
+        let (coll_tx, coll_rx) = std::sync::mpsc::channel::<Tagged>();
+        let mut worker_txs = Vec::with_capacity(workers);
+        let coll_rx = std::sync::Mutex::new(Some(coll_rx));
+        std::thread::scope(|ws| {
+            for _ in 0..workers {
+                let (wtx, wrx) = sync_channel::<Tagged>(4);
+                worker_txs.push(wtx);
+                let ctx = coll_tx.clone();
+                ws.spawn(move || {
+                    Self::lane_worker(mode, wrx, ctx);
+                });
+            }
+            drop(coll_tx);
+            // reorder stage: workers complete out of order; buffer by
+            // seqno and emit contiguously so ordering is identical to
+            // the single-threaded pipeline
+            let txr = tx.clone();
+            let reorder = ws.spawn(move || {
+                use std::collections::BTreeMap;
+                let coll_rx = coll_rx.lock().unwrap().take().unwrap();
+                let mut next = 0u64;
+                let mut buf: BTreeMap<u64, Item> = BTreeMap::new();
+                for (seq, item) in coll_rx {
+                    buf.insert(seq, item);
+                    while let Some(x) = buf.remove(&next) {
+                        if txr.send(x).is_err() {
+                            return;
+                        }
+                        next += 1;
+                    }
+                }
+                // channel closed with contiguous seqnos => buf is empty
+            });
+            // router (this thread): assign seqnos in arrival order,
+            // pin each open-file slot to one worker so its chain
+            // stays FIFO-serial
+            let mut seqno = 0u64;
+            for item in rx {
+                let slot = item.as_ref().map(|d| d.reader_slot).unwrap_or(0);
+                let w = (slot as usize) % workers;
+                if worker_txs[w].send((seqno, item)).is_err() {
+                    break;
+                }
+                seqno += 1;
+            }
+            drop(worker_txs);
+            let _ = reorder.join();
+        });
+    }
+
+    /// One lane worker: the per-chain logic of `hash_lane` over tagged
+    /// items, forwarding completion order (scrambled across workers) to
+    /// the reorder stage.
+    fn lane_worker(
+        mode: LaneMode,
+        rx: std::sync::mpsc::Receiver<(u64, JsResult<FileReaderData>)>,
+        tx: std::sync::mpsc::Sender<(u64, JsResult<FileReaderData>)>,
+    ) {
+        use std::collections::HashMap;
+        let mut lanes: HashMap<u64, LaneProd> = HashMap::new();
+        let mut _upd = std::time::Duration::ZERO;
+        for (seq, item) in rx {
+            let item = match item {
+                Ok(mut data) => {
+                    if !matches!(mode, LaneMode::Off) {
+                        let lp = lanes.entry(data.reader_slot).or_insert_with(|| match mode {
+                            LaneMode::FileOnly => LaneProd::File(parpar_hasher::FileMd5Ctx::new()),
+                            LaneMode::States(ss) => {
+                                LaneProd::States(parpar_hasher::LaneProducer::new(ss))
+                            }
+                            LaneMode::Off => unreachable!(),
+                        });
+                        let _t = std::time::Instant::now();
+                        match lp {
+                            LaneProd::File(c) => c.update(&data.buffer[..data.len]),
+                            LaneProd::States(p) => {
+                                p.update(&data.buffer[..data.len], &mut data.block_states)
+                            }
+                        }
+                        _upd += _t.elapsed();
+                        if data.eof {
+                            if let Some(lp) = lanes.remove(&data.reader_slot) {
+                                data.file_md5 = Some(match lp {
+                                    LaneProd::File(mut c) => c.finish(),
+                                    LaneProd::States(mut p) => p.finish(&mut data.block_states),
+                                });
+                            }
+                        }
+                    }
+                    Ok(data)
+                }
+                Err(e) => Err(e),
+            };
+            if tx.send((seq, item)).is_err() {
+                return;
+            }
+        }
+        if std::env::var_os("PARPAR_PERF").is_some() {
+            eprintln!("[perf] lane-worker: upd={:.2}s", _upd.as_secs_f64());
         }
     }
 
