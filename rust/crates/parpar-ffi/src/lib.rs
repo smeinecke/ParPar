@@ -604,15 +604,19 @@ impl Drop for FfiGfProc {
         if !self.closed {
             let _ = self.close();
         }
-        // purge parked buffers keyed to this proc: after free the raw
-        // pointer may be reused by a new proc, and a stale event could
-        // otherwise resolve against the wrong pending entry
+        unsafe { sys::pps_gfp_free(self.raw) }
+        // purge parked buffers keyed to this proc only after the free:
+        // pps_gfp_free no-ops on a still-running proc, and dropping the
+        // input/output storage while the C++ transfer thread is copying
+        // it would be a use-after-free. Once the free has actually run,
+        // the threads are joined and the memory is unreferenced; stale
+        // events can no longer resolve against a reused proc pointer
+        // because their pending entry is gone.
         self.inner
             .pending
             .lock()
             .unwrap()
             .retain(|k, _| k.0 != self.raw as usize);
-        unsafe { sys::pps_gfp_free(self.raw) }
     }
 }
 
